@@ -332,7 +332,7 @@ mod tests {
         let engaged = d("halt_engage", json!({"reason": "drill"})).await.unwrap();
         assert_eq!(engaged["halted"], true);
         // Copy Mint cannot be started while halted.
-        assert_eq!(crate::copy_mint::start(&st, "LIVE").err().unwrap(), HALTED_MESSAGE);
+        assert_eq!(crate::copy_mint::start(&st, 0, "LIVE").err().unwrap(), HALTED_MESSAGE);
         // Status polling works and reports the reason.
         let s = d("halt_status", json!(null)).await.unwrap();
         assert_eq!(s["reason"], "drill");

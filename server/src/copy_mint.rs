@@ -1,4 +1,13 @@
-use std::collections::VecDeque;
+//! Copy Mint monitor: Smart Copy Rules engine (Phases 1–5).
+//!
+//! Multiple network profiles can run at once (Phase 5); each profile is
+//! one chain with its own watched wallets, rules, detection mode and
+//! durable run allowance. Execution across profiles is serialized by the
+//! global money-path busy guard, and every attempt — confirmed, pending
+//! or manually approved — goes through the same eligibility, simulation,
+//! persistent-ledger and STOP ALL checks.
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -10,11 +19,14 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::copy_ledger::{day_key, BeginEvent, LedgerBudget, NewEvent};
-use crate::copy_ws::{derive_ws_urls, spawn_ws, WsEvent, WsHandle};
+use crate::copy_ws::{derive_ws_urls, spawn_ws_tagged, WsEvent, WsHandle};
 use crate::state::{now_unix, now_unix_ms, AppState, MintBusyGuard, RunLabel};
 
 const MAX_BLOCKS_PER_POLL: u64 = 8;
 const HISTORY_SIZE: usize = 50;
+const MAX_PROFILES: usize = 8;
+/// Manual Approval: how long a detected mint waits for the operator.
+const APPROVAL_TTL_SEC: u64 = 180;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,13 +46,6 @@ struct Event {
     detected_at_ms: u64,
 }
 
-/// How a candidate was detected (Phase 4 delay visibility).
-struct AttemptMeta {
-    source_block: Option<u64>,
-    detected_at_ms: u64,
-    pending: bool,
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WalletResult {
@@ -48,6 +53,14 @@ struct WalletResult {
     status: String,
     tx_hash: Option<String>,
     gas_used: Option<u64>,
+}
+
+/// How a candidate was detected (Phase 4 delay visibility).
+#[derive(Clone, Copy)]
+struct AttemptMeta {
+    source_block: Option<u64>,
+    detected_at_ms: u64,
+    pending: bool,
 }
 
 /// Cooldown between reserved attempts. NFT/spending/duplicate limits are
@@ -67,113 +80,54 @@ impl Cooldown {
 
 struct Run {
     id: u64,
-    /// Durable identity of this Start, persisted in `copy_mint_run.json` so
-    /// a restart continues the same run allowance instead of granting a new
-    /// one. Cleared when the run ends (stop / limit / lock / halt).
+    /// Durable identity of this Start, persisted in `copy_mint_run.json`
+    /// so a restart continues the same run allowance instead of granting a
+    /// new one. Cleared when the run ends (stop / limit / lock / halt).
     key: String,
     next_block: Option<u64>,
     cooldown: Cooldown,
     /// Pending hashes already fetched this run (avoid refetch spam; the
     /// durable duplicate lock is the ledger, this is just a cache).
-    seen_pending: std::collections::HashSet<String>,
+    seen_pending: HashSet<String>,
+}
+
+/// A detected mint waiting for Manual Approval (Phase 5). Stored BEFORE
+/// any durable event row exists, so approving later is not blocked by
+/// duplicate protection; all rules are re-checked at execution time.
+struct PendingApproval {
+    candidate: Candidate,
+    cfg: Config,
+    run_id: u64,
+    meta: AttemptMeta,
+    expires_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalView {
+    source_tx: String,
+    contract: String,
+    source_wallet: String,
+    quantity: u32,
+    value: String,
+    pending: bool,
+    detected_at_ms: u64,
+    expires_at: u64,
 }
 
 #[derive(Default)]
-pub struct Monitor {
+struct Profile {
     config: Option<Config>,
-    next_id: u64,
     run: Option<Run>,
     in_flight: bool,
     issue: Option<&'static str>,
     events: VecDeque<Event>,
     ws_connected: bool,
     last_block: Option<u64>,
+    pending_approval: Option<PendingApproval>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Status {
-    config: Config,
-    running: bool,
-    in_flight: bool,
-    issue: Option<&'static str>,
-    /// NFTs counted against the current (or last) run's total cap, from the
-    /// durable ledger.
-    used: u32,
-    /// Native currency counted against today's daily cap (UTC day).
-    daily_used: String,
-    daily_cap: String,
-    /// Set when the safety ledger cannot be opened: live mode is blocked.
-    ledger_error: Option<String>,
-    /// Phase 4: WebSocket feed state and latest block seen.
-    ws_connected: bool,
-    last_block: Option<u64>,
-    events: VecDeque<Event>,
-}
-
-fn run_key_path(state: &AppState) -> PathBuf {
-    state
-        .session
-        .lock()
-        .config_path()
-        .with_file_name("copy_mint_run.json")
-}
-
-/// The current run's durable key, if a run was active when the process last
-/// stopped. A restart continues that run's NFT allowance; it does not grant
-/// a fresh one. The key is removed when a run ends deliberately.
-fn load_run_key(state: &AppState) -> Option<String> {
-    let data = std::fs::read(run_key_path(state)).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    v.get("runKey")?.as_str().map(str::to_string)
-}
-
-fn clear_run_key(state: &AppState) {
-    let _ = std::fs::remove_file(run_key_path(state));
-}
-
-fn path(state: &AppState) -> PathBuf {
-    state
-        .session
-        .lock()
-        .config_path()
-        .with_file_name("copy_mint.json")
-}
-
-impl Monitor {
-    fn load(&mut self, path: PathBuf) -> Result<&Config, String> {
-        if self.config.is_none() {
-            let cfg = match std::fs::read(path) {
-                Ok(data) => {
-                    let mut cfg: Config =
-                        serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-                    cfg.validate().map_err(|e| e.to_string())?;
-                    cfg
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-                Err(e) => return Err(e.to_string()),
-            };
-            self.config = Some(cfg);
-        }
-        Ok(self.config.as_ref().unwrap())
-    }
-
-    fn status(&self) -> Status {
-        Status {
-            config: self.config.clone().unwrap_or_default(),
-            running: self.run.is_some(),
-            in_flight: self.in_flight,
-            issue: self.issue,
-            used: 0,
-            daily_used: "0".into(),
-            daily_cap: String::new(),
-            ledger_error: None,
-            ws_connected: self.ws_connected,
-            last_block: self.last_block,
-            events: self.events.clone(),
-        }
-    }
-
+impl Profile {
     fn record(&mut self, event: Event) {
         eprintln!(
             "copy-mint dry_run={} source={} contract={} quantity={} status={} results={:?}",
@@ -189,32 +143,215 @@ impl Monitor {
         }
         self.events.push_front(event);
     }
+
+    fn approval_view(&self) -> Option<ApprovalView> {
+        self.pending_approval.as_ref().map(|p| ApprovalView {
+            source_tx: format!("{:?}", p.candidate.hash),
+            contract: format!("{:?}", p.candidate.contract),
+            source_wallet: format!("{:?}", p.candidate.source),
+            quantity: p.candidate.quantity,
+            value: minter_core::amount::wei_to_eth_string(p.candidate.value),
+            pending: p.meta.pending,
+            detected_at_ms: p.meta.detected_at_ms,
+            expires_at: p.expires_at,
+        })
+    }
+}
+
+pub struct Monitor {
+    profiles: Vec<Profile>,
+    loaded: bool,
+    next_id: u64,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            profiles: vec![Profile::default()],
+            loaded: false,
+            next_id: 0,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileStatus {
+    config: Config,
+    running: bool,
+    in_flight: bool,
+    issue: Option<&'static str>,
+    /// NFTs counted against the current run's total cap, from the ledger.
+    used: u32,
+    /// Native currency counted against today's cap on this chain (UTC).
+    daily_used: String,
+    daily_cap: String,
+    ws_connected: bool,
+    last_block: Option<u64>,
+    pending_approval: Option<ApprovalView>,
+    events: VecDeque<Event>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    profiles: Vec<ProfileStatus>,
+    /// Set when the safety ledger cannot be opened: live mode is blocked.
+    ledger_error: Option<String>,
+}
+
+fn config_path(state: &AppState) -> PathBuf {
+    state
+        .session
+        .lock()
+        .config_path()
+        .with_file_name("copy_mint.json")
+}
+
+fn run_keys_path(state: &AppState) -> PathBuf {
+    state
+        .session
+        .lock()
+        .config_path()
+        .with_file_name("copy_mint_run.json")
+}
+
+/// Durable run keys per profile id. Legacy files held one `runKey` for the
+/// single profile; it is honoured for the first profile.
+fn load_run_keys(state: &AppState) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(data) = std::fs::read(run_keys_path(state)) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
+            if let Some(runs) = v.get("runs").and_then(|r| r.as_object()) {
+                for (k, val) in runs {
+                    if let Some(key) = val.as_str() {
+                        out.insert(k.clone(), key.to_string());
+                    }
+                }
+            } else if let Some(key) = v.get("runKey").and_then(|k| k.as_str()) {
+                out.insert(String::new(), key.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn save_run_keys(state: &AppState, keys: &HashMap<String, String>) {
+    let _ = crate::statefiles::save_json_file(
+        &run_keys_path(state),
+        &json!({ "runs": keys, "updatedAt": now_unix() }),
+    );
+}
+
+fn clear_run_key(state: &AppState, profile_id: &str) {
+    let mut keys = load_run_keys(state);
+    keys.remove(profile_id);
+    keys.remove("");
+    save_run_keys(state, &keys);
+}
+
+impl Monitor {
+    /// Load profiles from disk once. Accepts the Phase 5 format
+    /// `{"profiles":[...]}` and the legacy single-config object.
+    fn ensure_loaded(&mut self, path: PathBuf) -> Result<(), String> {
+        if self.loaded {
+            return Ok(());
+        }
+        // In-memory profiles already configured (e.g. tests, or a save
+        // that raced the first load) win over the file.
+        if self.profiles.iter().any(|p| p.config.is_some()) {
+            self.loaded = true;
+            return Ok(());
+        }
+        let configs: Vec<Config> = match std::fs::read(&path) {
+            Ok(data) => {
+                let v: serde_json::Value =
+                    serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+                if let Some(list) = v.get("profiles") {
+                    serde_json::from_value(list.clone()).map_err(|e| e.to_string())?
+                } else {
+                    vec![serde_json::from_value(v).map_err(|e| e.to_string())?]
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![Config::default()],
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut profiles = Vec::new();
+        for mut cfg in configs.into_iter().take(MAX_PROFILES) {
+            cfg.validate().map_err(|e| e.to_string())?;
+            if cfg.profile_id.is_empty() {
+                cfg.profile_id = format!("p{}-{}", now_unix_ms(), profiles.len());
+            }
+            profiles.push(Profile {
+                config: Some(cfg),
+                ..Profile::default()
+            });
+        }
+        if profiles.is_empty() {
+            profiles.push(Profile {
+                config: Some(Config::default()),
+                ..Profile::default()
+            });
+        }
+        self.profiles = profiles;
+        self.loaded = true;
+        Ok(())
+    }
+
+    fn persist(&self, path: &PathBuf) -> Result<(), String> {
+        let configs: Vec<&Config> = self
+            .profiles
+            .iter()
+            .filter_map(|p| p.config.as_ref())
+            .collect();
+        crate::statefiles::save_json_file(path, &json!({ "profiles": configs }))
+    }
 }
 
 pub fn status(state: &AppState) -> Result<Status, String> {
-    let path = path(state);
-    let (mut status, run_key) = {
+    let path = config_path(state);
+    let (mut profiles, run_keys, chain_ids) = {
         let mut monitor = state.copy_mint.lock();
-        let cfg = monitor.load(path)?.clone();
-        let mut status = monitor.status();
-        status.daily_cap = cfg.daily_spend_cap.clone();
-        let run_key = monitor.run.as_ref().map(|r| r.key.clone());
-        (status, run_key)
+        monitor.ensure_loaded(path)?;
+        let mut out = Vec::new();
+        let mut keys = Vec::new();
+        let mut chains = Vec::new();
+        for profile in &monitor.profiles {
+            let cfg = profile.config.clone().unwrap_or_default();
+            chains.push(cfg.chain_id().unwrap_or(0));
+            keys.push(profile.run.as_ref().map(|r| r.key.clone()));
+            out.push(ProfileStatus {
+                daily_cap: cfg.daily_spend_cap.clone(),
+                config: cfg,
+                running: profile.run.is_some(),
+                in_flight: profile.in_flight,
+                issue: profile.issue,
+                used: 0,
+                daily_used: "0".into(),
+                ws_connected: profile.ws_connected,
+                last_block: profile.last_block,
+                pending_approval: profile.approval_view(),
+                events: profile.events.clone(),
+            });
+        }
+        (out, keys, chains)
     };
+    let mut ledger_error = None;
     match state.ledger() {
         Ok(ledger) => {
-            if let Some(run_key) = &run_key {
-                status.used = ledger.run_nfts(run_key, None).unwrap_or(0);
-            }
-            if let Ok(spent) = ledger.spent_on(&day_key(now_unix())) {
-                status.daily_used = minter_core::amount::wei_to_eth_string(spent);
-            }
-            // Durable history survives restarts; in-memory events are only
-            // a fallback when the ledger is unavailable.
-            if let Ok(events) = ledger.recent_events(HISTORY_SIZE) {
-                if !events.is_empty() {
-                    status.events = events
+            for (i, profile) in profiles.iter_mut().enumerate() {
+                if let Some(Some(run_key)) = run_keys.get(i) {
+                    profile.used = ledger.run_nfts(run_key, None).unwrap_or(0);
+                }
+                if let Ok(spent) = ledger.spent_on(&day_key(now_unix()), chain_ids[i]) {
+                    profile.daily_used = minter_core::amount::wei_to_eth_string(spent);
+                }
+                // Durable history survives restarts; in-memory events are
+                // only a fallback when the ledger is unavailable.
+                if let Ok(events) = ledger.recent_events(HISTORY_SIZE) {
+                    let mine: VecDeque<Event> = events
                         .into_iter()
+                        .filter(|e| e.chain_id == chain_ids[i])
                         .map(|e| Event {
                             at: e.at,
                             source_tx: e.source_tx,
@@ -236,48 +373,118 @@ pub fn status(state: &AppState) -> Result<Status, String> {
                                 .collect(),
                         })
                         .collect();
+                    if !mine.is_empty() {
+                        profile.events = mine;
+                    }
                 }
             }
         }
-        Err(e) => status.ledger_error = Some(e),
+        Err(e) => ledger_error = Some(e),
     }
-    Ok(status)
+    Ok(Status {
+        profiles,
+        ledger_error,
+    })
 }
 
-pub fn save(state: &AppState, mut cfg: Config) -> Result<Status, String> {
+pub fn save(state: &AppState, index: usize, mut cfg: Config) -> Result<Status, String> {
     cfg.validate().map_err(|e| e.to_string())?;
-    let path = path(state);
+    let path = config_path(state);
     let mut monitor = state.copy_mint.lock();
-    if monitor.run.is_some() || monitor.in_flight {
-        return Err("Stop copy mint and wait for any active attempt before editing".into());
+    monitor.ensure_loaded(path.clone())?;
+    let profile = monitor
+        .profiles
+        .get_mut(index)
+        .ok_or("No such Copy Mint profile")?;
+    if profile.run.is_some() || profile.in_flight {
+        return Err("Stop this profile and wait for any active attempt before editing".into());
     }
-    crate::statefiles::save_json_file(&path, &cfg)?;
-    monitor.config = Some(cfg);
-    monitor.issue = None;
+    if cfg.profile_id.is_empty() {
+        cfg.profile_id = profile
+            .config
+            .as_ref()
+            .map(|c| c.profile_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| format!("p{}-{}", now_unix_ms(), index));
+    }
+    profile.config = Some(cfg);
+    profile.issue = None;
+    profile.pending_approval = None;
+    monitor.persist(&path)?;
     drop(monitor);
     status(state)
 }
 
-pub fn start(state: &AppState, confirm: &str) -> Result<Status, String> {
+pub fn add_profile(state: &AppState) -> Result<Status, String> {
+    let path = config_path(state);
+    let mut monitor = state.copy_mint.lock();
+    monitor.ensure_loaded(path.clone())?;
+    if monitor.profiles.len() >= MAX_PROFILES {
+        return Err(format!("At most {MAX_PROFILES} Copy Mint profiles"));
+    }
+    let n = monitor.profiles.len() + 1;
+    let cfg = Config {
+        profile_id: format!("p{}-{}", now_unix_ms(), n),
+        name: format!("Profile {n}"),
+        ..Config::default()
+    };
+    monitor.profiles.push(Profile {
+        config: Some(cfg),
+        ..Profile::default()
+    });
+    monitor.persist(&path)?;
+    drop(monitor);
+    status(state)
+}
+
+pub fn remove_profile(state: &AppState, index: usize) -> Result<Status, String> {
+    let path = config_path(state);
+    let mut monitor = state.copy_mint.lock();
+    monitor.ensure_loaded(path.clone())?;
+    if monitor.profiles.len() <= 1 {
+        return Err("Keep at least one Copy Mint profile".into());
+    }
+    let profile = monitor
+        .profiles
+        .get(index)
+        .ok_or("No such Copy Mint profile")?;
+    if profile.run.is_some() || profile.in_flight {
+        return Err("Stop this profile before removing it".into());
+    }
+    let removed = monitor.profiles.remove(index);
+    monitor.persist(&path)?;
+    drop(monitor);
+    if let Some(cfg) = removed.config {
+        clear_run_key(state, &cfg.profile_id);
+    }
+    status(state)
+}
+
+pub fn start(state: &AppState, index: usize, confirm: &str) -> Result<Status, String> {
     if state.is_halted() {
         return Err(crate::halt::HALTED_MESSAGE.into());
     }
-    // Open the ledger and read the persisted run key BEFORE taking the
+    // Open the ledger and read persisted run keys BEFORE taking the
     // session/monitor locks (lock order: never session while holding
     // copy_ledger, never copy_ledger while holding copy_mint).
     let ledger_ready = state.ledger();
-    let persisted_run_key = load_run_key(state);
+    let persisted_keys = load_run_keys(state);
     let session = state.session.lock();
     if !session.is_unlocked() {
         return Err("Unlock the vault first".into());
     }
     let mut monitor = state.copy_mint.lock();
-    if monitor.run.is_some() || monitor.in_flight {
-        return Err("Copy mint is already active".into());
+    monitor.ensure_loaded(session.config_path().with_file_name("copy_mint.json"))?;
+    let profile = monitor
+        .profiles
+        .get_mut(index)
+        .ok_or("No such Copy Mint profile")?;
+    if profile.run.is_some() || profile.in_flight {
+        return Err("This Copy Mint profile is already active".into());
     }
-    let cfg = monitor.load(session.config_path().with_file_name("copy_mint.json"))?;
-    if cfg.watch.is_empty() || cfg.wallets.is_empty() {
-        return Err("Add watched addresses and select local wallets".into());
+    let cfg = profile.config.clone().unwrap_or_default();
+    if cfg.enabled_watch_count() == 0 || cfg.wallets.is_empty() {
+        return Err("Add enabled watched addresses and select local wallets".into());
     }
     if cfg
         .wallets
@@ -310,133 +517,276 @@ pub fn start(state: &AppState, confirm: &str) -> Result<Status, String> {
         return Err("copy.liveConfirmRequired".into());
     }
     monitor.next_id += 1;
-    // Continue the previous run's allowance after a restart; a fresh key is
-    // minted only when the previous run ended deliberately.
-    let key = persisted_run_key.unwrap_or_else(|| {
-        let key = format!("run-{}-{}", now_unix(), monitor.next_id);
-        // Written after the locks drop below would race a second start;
-        // save_json_file only touches the filesystem, no locks involved.
-        let path = session
-            .config_path()
-            .with_file_name("copy_mint_run.json");
-        let _ = crate::statefiles::save_json_file(
-            &path,
-            &json!({ "runKey": key, "startedAt": now_unix() }),
-        );
-        key
-    });
-    monitor.run = Some(Run {
-        id: monitor.next_id,
+    let run_id = monitor.next_id;
+    // Continue the previous run's allowance after a restart; a fresh key
+    // is minted only when the previous run ended deliberately.
+    let key = persisted_keys
+        .get(&cfg.profile_id)
+        .or_else(|| persisted_keys.get(""))
+        .cloned()
+        .unwrap_or_else(|| {
+            let key = format!("run-{}-{}", now_unix(), run_id);
+            let mut keys = persisted_keys.clone();
+            keys.insert(cfg.profile_id.clone(), key.clone());
+            // NB: session lock is held here; write via its path directly
+            // instead of save_run_keys(), which would re-lock the session.
+            let path = session
+                .config_path()
+                .with_file_name("copy_mint_run.json");
+            let _ = crate::statefiles::save_json_file(
+                &path,
+                &json!({ "runs": keys, "updatedAt": now_unix() }),
+            );
+            key
+        });
+    let profile = &mut monitor.profiles[index];
+    profile.run = Some(Run {
+        id: run_id,
         key,
         next_block: None,
         cooldown: Cooldown::default(),
-        seen_pending: std::collections::HashSet::new(),
+        seen_pending: HashSet::new(),
     });
-    monitor.ws_connected = false;
-    monitor.last_block = None;
-    monitor.issue = Some("starting");
+    profile.issue = Some("starting");
+    profile.ws_connected = false;
+    profile.last_block = None;
+    profile.pending_approval = None;
     drop(monitor);
     drop(session);
     status(state)
 }
 
-pub fn stop(state: &AppState) -> Status {
-    {
+fn end_run(state: &AppState, index: usize, issue: Option<&'static str>) {
+    let profile_id = {
         let mut monitor = state.copy_mint.lock();
-        monitor.run = None;
-        monitor.issue = None;
-        monitor.ws_connected = false;
+        let Some(profile) = monitor.profiles.get_mut(index) else {
+            return;
+        };
+        let was_running = profile.run.take().is_some();
+        profile.ws_connected = false;
+        profile.pending_approval = None;
+        if was_running || issue.is_some() {
+            profile.issue = issue;
+        }
+        if was_running {
+            profile.config.as_ref().map(|c| c.profile_id.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(profile_id) = profile_id {
+        clear_run_key(state, &profile_id);
     }
-    clear_run_key(state);
-    status(state).unwrap_or_else(|_| state.copy_mint.lock().status())
 }
 
-/// STOP ALL: drop the run so no new events are taken. Returns whether a
-/// monitor was actually running. An attempt already in flight sees the
-/// tripped cancel token and stops before its next signature.
+pub fn stop(state: &AppState, index: usize) -> Status {
+    end_run(state, index, None);
+    status(state).unwrap_or(Status {
+        profiles: vec![],
+        ledger_error: None,
+    })
+}
+
+/// STOP ALL: drop every run so no new events are taken. Returns whether
+/// any monitor was actually running. Attempts already in flight see the
+/// tripped cancel token and stop before their next signature.
 pub fn on_halt(state: &AppState) -> bool {
-    let was_running = {
+    let (was_running, profile_ids) = {
         let mut monitor = state.copy_mint.lock();
-        let was_running = monitor.run.take().is_some();
-        monitor.ws_connected = false;
-        if was_running || monitor.in_flight {
-            monitor.issue = Some("halted");
+        let mut was_running = false;
+        let mut ids = Vec::new();
+        for profile in &mut monitor.profiles {
+            if profile.run.take().is_some() {
+                was_running = true;
+                if let Some(cfg) = &profile.config {
+                    ids.push(cfg.profile_id.clone());
+                }
+            }
+            profile.ws_connected = false;
+            profile.pending_approval = None;
+            if was_running || profile.in_flight {
+                profile.issue = Some("halted");
+            }
         }
-        was_running
+        (was_running, ids)
     };
-    if was_running {
-        clear_run_key(state);
+    for id in profile_ids {
+        clear_run_key(state, &id);
     }
     was_running
 }
 
 pub fn on_vault_lock(state: &AppState) {
-    let was_running = {
+    let profile_ids = {
         let mut monitor = state.copy_mint.lock();
-        let was_running = monitor.run.take().is_some();
-        monitor.ws_connected = false;
-        if was_running {
-            monitor.issue = Some("locked");
+        let mut ids = Vec::new();
+        for profile in &mut monitor.profiles {
+            if profile.run.take().is_some() {
+                profile.issue = Some("locked");
+                if let Some(cfg) = &profile.config {
+                    ids.push(cfg.profile_id.clone());
+                }
+            }
+            profile.ws_connected = false;
+            profile.pending_approval = None;
         }
-        was_running
+        ids
     };
-    if was_running {
-        clear_run_key(state);
+    for id in profile_ids {
+        clear_run_key(state, &id);
     }
+}
+
+/// Manual Approval: operator approved the waiting mint. Execution runs in
+/// the background through the full attempt path (all rules re-checked);
+/// the dashboard polls status for the outcome.
+pub fn approve(state: Arc<AppState>, index: usize) -> Result<Status, String> {
+    if state.is_halted() {
+        return Err(crate::halt::HALTED_MESSAGE.into());
+    }
+    let pending = {
+        let mut monitor = state.copy_mint.lock();
+        let profile = monitor
+            .profiles
+            .get_mut(index)
+            .ok_or("No such Copy Mint profile")?;
+        let pending = profile
+            .pending_approval
+            .take()
+            .ok_or("No mint is waiting for approval")?;
+        if pending.expires_at < now_unix() {
+            profile.record(Event {
+                at: now_unix(),
+                source_tx: format!("{:?}", pending.candidate.hash),
+                contract: format!("{:?}", pending.candidate.contract),
+                dry_run: pending.cfg.dry_run,
+                quantity: pending.candidate.quantity,
+                status: "approvalExpired".into(),
+                results: vec![],
+                source_block: pending.meta.source_block,
+                detected_at_ms: pending.meta.detected_at_ms,
+            });
+            return Err("That approval expired; the mint was not copied".into());
+        }
+        if profile.run.as_ref().is_none_or(|r| r.id != pending.run_id) {
+            return Err("Monitoring stopped; the mint was not copied".into());
+        }
+        pending
+    };
+    let rpc = {
+        let session = state.session.lock();
+        if !session.is_unlocked() {
+            return Err("Unlock the vault first".into());
+        }
+        let urls =
+            minter_core::api::collect_rpc_urls_for_chain(&session.env, Some(&pending.cfg.chain), &[]);
+        crate::state::cached_rpc(&state, &pending.cfg.chain, urls)
+    };
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        attempt(
+            &state2,
+            &rpc,
+            &pending.cfg,
+            index,
+            pending.run_id,
+            pending.candidate,
+            pending.meta,
+            true,
+        )
+        .await;
+    });
+    status(&state)
+}
+
+pub fn reject(state: &AppState, index: usize) -> Result<Status, String> {
+    let mut monitor = state.copy_mint.lock();
+    let profile = monitor
+        .profiles
+        .get_mut(index)
+        .ok_or("No such Copy Mint profile")?;
+    let pending = profile
+        .pending_approval
+        .take()
+        .ok_or("No mint is waiting for approval")?;
+    profile.record(Event {
+        at: now_unix(),
+        source_tx: format!("{:?}", pending.candidate.hash),
+        contract: format!("{:?}", pending.candidate.contract),
+        dry_run: pending.cfg.dry_run,
+        quantity: pending.candidate.quantity,
+        status: "rejected".into(),
+        results: vec![],
+        source_block: pending.meta.source_block,
+        detected_at_ms: pending.meta.detected_at_ms,
+    });
+    drop(monitor);
+    status(state)
 }
 
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
         // HTTP polling is always running: it is the detection method in
-        // "poll" mode and the safety fallback if the WebSocket feed dies.
+        // "poll" mode and the safety fallback if a WebSocket feed dies.
         let mut timer = tokio::time::interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ws: Option<(u64, WsHandle)> = None;
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<(usize, WsEvent)>(512);
+        let mut feeds: HashMap<usize, (u64, WsHandle)> = HashMap::new();
         loop {
-            // Wait for the next poll tick or a WebSocket event.
-            let mut ws_event: Option<WsEvent> = None;
-            match &mut ws {
-                Some((_, handle)) => {
-                    tokio::select! {
-                        _ = timer.tick() => {}
-                        event = handle.rx.recv() => { ws_event = event; }
-                    }
-                }
-                None => {
-                    timer.tick().await;
-                }
+            let mut ws_event: Option<(usize, WsEvent)> = None;
+            tokio::select! {
+                _ = timer.tick() => {}
+                event = ws_rx.recv() => { ws_event = event; }
             }
-            let snapshot = {
+            // Snapshot running profiles.
+            let snapshot: Vec<(usize, u64, Option<u64>, Config)> = {
                 let monitor = state.copy_mint.lock();
                 monitor
-                    .run
-                    .as_ref()
-                    .zip(monitor.config.as_ref())
-                    .map(|(run, cfg)| (run.id, run.next_block, cfg.clone()))
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        p.run
+                            .as_ref()
+                            .zip(p.config.as_ref())
+                            .map(|(run, cfg)| (i, run.id, run.next_block, cfg.clone()))
+                    })
+                    .collect()
             };
-            let Some((id, next, cfg)) = snapshot else {
-                ws = None;
-                continue;
-            };
-            let (rpc, urls) = {
+            // Drop feeds for profiles no longer running / polling.
+            feeds.retain(|index, (run_id, _)| {
+                snapshot
+                    .iter()
+                    .any(|(i, id, _, cfg)| i == index && id == run_id && cfg.detection != "poll")
+            });
+            // Approval expiry sweep.
+            {
+                let mut monitor = state.copy_mint.lock();
+                for profile in &mut monitor.profiles {
+                    if profile
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|p| p.expires_at < now_unix())
+                    {
+                        let pending = profile.pending_approval.take().unwrap();
+                        profile.record(Event {
+                            at: now_unix(),
+                            source_tx: format!("{:?}", pending.candidate.hash),
+                            contract: format!("{:?}", pending.candidate.contract),
+                            dry_run: pending.cfg.dry_run,
+                            quantity: pending.candidate.quantity,
+                            status: "approvalExpired".into(),
+                            results: vec![],
+                            source_block: pending.meta.source_block,
+                            detected_at_ms: pending.meta.detected_at_ms,
+                        });
+                    }
+                }
+            }
+            let rpc_for = |cfg: &Config| -> Option<(Arc<RpcClient>, Vec<String>)> {
                 let session = state.session.lock();
                 if !session.is_unlocked() {
-                    let ended = {
-                        let mut monitor = state.copy_mint.lock();
-                        if monitor.run.as_ref().is_some_and(|r| r.id == id) {
-                            monitor.run = None;
-                            monitor.issue = Some("locked");
-                            monitor.ws_connected = false;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if ended {
-                        clear_run_key(&state);
-                    }
-                    ws = None;
-                    continue;
+                    return None;
                 }
                 let urls = minter_core::api::collect_rpc_urls_for_chain(
                     &session.env,
@@ -444,47 +794,89 @@ pub fn spawn(state: Arc<AppState>) {
                     &[],
                 );
                 let rpc = crate::state::cached_rpc(&state, &cfg.chain, urls.clone());
-                (rpc, urls)
+                Some((rpc, urls))
             };
-            // (Re)spawn the feed for this run when detection wants one.
-            if cfg.detection != "poll" && ws.as_ref().is_none_or(|(run_id, _)| *run_id != id) {
-                let ws_urls = derive_ws_urls(&cfg.ws_url, &urls);
-                let chain_id = cfg.chain_id().unwrap_or(0);
-                ws = Some((
-                    id,
-                    spawn_ws(ws_urls, chain_id, cfg.detection == "pending"),
-                ));
-            }
-            if cfg.detection == "poll" {
-                ws = None;
-            }
-            match ws_event {
-                Some(WsEvent::Connected) => {
-                    state.copy_mint.lock().ws_connected = true;
+            if let Some((index, event)) = ws_event {
+                let Some((_, run_id, _, cfg)) =
+                    snapshot.iter().find(|(i, _, _, _)| *i == index).cloned()
+                else {
                     continue;
+                };
+                match event {
+                    WsEvent::Connected => {
+                        if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+                            p.ws_connected = true;
+                        }
+                        continue;
+                    }
+                    WsEvent::Disconnected => {
+                        if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+                            p.ws_connected = false;
+                        }
+                        // Fall through to polling below.
+                    }
+                    WsEvent::NewHead(number) => {
+                        if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+                            p.last_block = Some(number);
+                        }
+                        // Poll this profile immediately; cursor dedupes.
+                        if let Some((rpc, _)) = rpc_for(&cfg) {
+                            let next = state
+                                .copy_mint
+                                .lock()
+                                .profiles
+                                .get(index)
+                                .and_then(|p| p.run.as_ref().map(|r| r.next_block));
+                            if let Some(next) = next {
+                                let _ = poll(&state, &rpc, &cfg, index, run_id, next).await;
+                            }
+                        }
+                        continue;
+                    }
+                    WsEvent::PendingTx(hash) => {
+                        if let Some((rpc, _)) = rpc_for(&cfg) {
+                            handle_pending(&state, &rpc, &cfg, index, run_id, &hash).await;
+                        }
+                        continue;
+                    }
                 }
-                Some(WsEvent::Disconnected) => {
-                    state.copy_mint.lock().ws_connected = false;
-                    // Fall through to a poll so a dead feed never blinds us.
-                }
-                Some(WsEvent::NewHead(number)) => {
-                    state.copy_mint.lock().last_block = Some(number);
-                    // Fall through: poll immediately, cursor dedupes.
-                }
-                Some(WsEvent::PendingTx(hash)) => {
-                    handle_pending(&state, &rpc, &cfg, id, &hash).await;
+            }
+            // Timer path: ensure feeds, then poll every running profile.
+            for (index, run_id, next, cfg) in &snapshot {
+                let Some((rpc, urls)) = rpc_for(cfg) else {
+                    end_run(&state, *index, Some("locked"));
                     continue;
+                };
+                if cfg.detection != "poll"
+                    && feeds.get(index).is_none_or(|(id, _)| id != run_id)
+                {
+                    let ws_urls = derive_ws_urls(&cfg.ws_url, &urls);
+                    let chain_id = cfg.chain_id().unwrap_or(0);
+                    feeds.insert(
+                        *index,
+                        (
+                            *run_id,
+                            spawn_ws_tagged(
+                                ws_urls,
+                                chain_id,
+                                cfg.detection == "pending",
+                                *index,
+                                ws_tx.clone(),
+                            ),
+                        ),
+                    );
                 }
-                None => {}
-            }
-            let result = poll(&state, &rpc, &cfg, id, next).await;
-            if result == Ok(true) {
-                timer.reset_immediately();
-            }
-            let issue = result.err();
-            let mut monitor = state.copy_mint.lock();
-            if monitor.run.as_ref().is_some_and(|r| r.id == id) {
-                monitor.issue = issue;
+                let result = poll(&state, &rpc, cfg, *index, *run_id, *next).await;
+                if result == Ok(true) {
+                    timer.reset_immediately();
+                }
+                let issue = result.err();
+                let mut monitor = state.copy_mint.lock();
+                if let Some(profile) = monitor.profiles.get_mut(*index) {
+                    if profile.run.as_ref().is_some_and(|r| r.id == *run_id) {
+                        profile.issue = issue;
+                    }
+                }
             }
         }
     });
@@ -498,11 +890,21 @@ pub fn spawn(state: Arc<AppState>) {
 /// If the source transaction is later replaced or reverts, our already
 /// broadcast copies cannot be recalled — that is the inherent Fast Copy
 /// risk, which is why this mode is opt-in per network.
-async fn handle_pending(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, hash: &str) {
+async fn handle_pending(
+    state: &AppState,
+    rpc: &RpcClient,
+    cfg: &Config,
+    index: usize,
+    id: u64,
+    hash: &str,
+) {
     let detected_at_ms = now_unix_ms();
     {
         let mut monitor = state.copy_mint.lock();
-        let Some(run) = monitor.run.as_mut().filter(|r| r.id == id) else {
+        let Some(profile) = monitor.profiles.get_mut(index) else {
+            return;
+        };
+        let Some(run) = profile.run.as_mut().filter(|r| r.id == id) else {
             return;
         };
         if run.seen_pending.len() > 8192 {
@@ -512,10 +914,7 @@ async fn handle_pending(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64
             return;
         }
     }
-    let tx = match rpc
-        .call("eth_getTransactionByHash", json!([hash]))
-        .await
-    {
+    let tx = match rpc.call("eth_getTransactionByHash", json!([hash])).await {
         Ok(tx) if !tx.is_null() => tx,
         _ => return,
     };
@@ -529,6 +928,7 @@ async fn handle_pending(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64
         state,
         rpc,
         cfg,
+        index,
         id,
         candidate,
         AttemptMeta {
@@ -536,6 +936,7 @@ async fn handle_pending(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64
             detected_at_ms,
             pending: true,
         },
+        false,
     )
     .await;
 }
@@ -544,6 +945,7 @@ async fn poll(
     state: &AppState,
     rpc: &RpcClient,
     cfg: &Config,
+    index: usize,
     id: u64,
     next: Option<u64>,
 ) -> Result<bool, &'static str> {
@@ -553,21 +955,23 @@ async fn poll(
         return Err("chainMismatch");
     }
     let tip = rpc.block_number().await.map_err(|_| "rpcError")?;
-    state.copy_mint.lock().last_block = Some(tip);
+    if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+        p.last_block = Some(tip);
+    }
     let Some(next) = next else {
-        advance(state, id, tip.saturating_add(1));
+        advance(state, index, id, tip.saturating_add(1));
         return Ok(false);
     };
     let confirmed = tip.saturating_sub(cfg.confirmation_depth);
     let last = confirmed.min(next.saturating_add(MAX_BLOCKS_PER_POLL - 1));
     for number in next..=last {
-        if state
+        let still_running = state
             .copy_mint
             .lock()
-            .run
-            .as_ref()
-            .is_none_or(|r| r.id != id)
-        {
+            .profiles
+            .get(index)
+            .is_some_and(|p| p.run.as_ref().is_some_and(|r| r.id == id));
+        if !still_running {
             return Ok(false);
         }
         let tag = format!("0x{number:x}");
@@ -595,6 +999,7 @@ async fn poll(
                     state,
                     rpc,
                     cfg,
+                    index,
                     id,
                     candidate,
                     AttemptMeta {
@@ -602,28 +1007,39 @@ async fn poll(
                         detected_at_ms: now_unix_ms(),
                         pending: false,
                     },
+                    false,
                 )
                 .await;
             }
         }
-        advance(state, id, number.saturating_add(1));
+        advance(state, index, id, number.saturating_add(1));
     }
     Ok(last < confirmed)
 }
 
-fn advance(state: &AppState, id: u64, next: u64) {
-    if let Some(run) = state.copy_mint.lock().run.as_mut().filter(|r| r.id == id) {
+fn advance(state: &AppState, index: usize, id: u64, next: u64) {
+    if let Some(run) = state
+        .copy_mint
+        .lock()
+        .profiles
+        .get_mut(index)
+        .and_then(|p| p.run.as_mut())
+        .filter(|r| r.id == id)
+    {
         run.next_block = Some(next);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
     state: &AppState,
     rpc: &RpcClient,
     cfg: &Config,
+    index: usize,
     id: u64,
     candidate: Candidate,
     meta: AttemptMeta,
+    approved: bool,
 ) {
     let mut event = Event {
         at: now_unix(),
@@ -636,18 +1052,13 @@ async fn attempt(
         source_block: meta.source_block,
         detected_at_ms: meta.detected_at_ms,
     };
-    let _ = meta.pending; // recorded via source_block=None + status flow
     // Durable ledger (Phase 2). Live mode fails closed without it; a dry run
     // may proceed (it cannot spend) but still records history when possible.
     let ledger = match state.ledger() {
         Ok(ledger) => Some(ledger),
         Err(e) => {
             if !cfg.dry_run {
-                let mut monitor = state.copy_mint.lock();
-                monitor.run = None;
-                monitor.issue = Some("ledgerError");
-                drop(monitor);
-                clear_run_key(state);
+                end_run(state, index, Some("ledgerError"));
                 eprintln!("[copy-mint] live attempt blocked: {e}");
                 return;
             }
@@ -670,11 +1081,7 @@ async fn attempt(
         // Replaced/cancelled source mints keep their nonce under a new
         // hash; never copy the same watched-wallet nonce twice.
         if let Some(nonce) = candidate.source_nonce {
-            match ledger.seen_source_nonce(
-                chain_id,
-                &format!("{:?}", candidate.source),
-                nonce,
-            ) {
+            match ledger.seen_source_nonce(chain_id, &format!("{:?}", candidate.source), nonce) {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(e) if !cfg.dry_run => {
@@ -685,18 +1092,46 @@ async fn attempt(
             }
         }
     }
+    // Manual Approval mode (Phase 5): park the mint for the operator.
+    // Nothing is reserved or recorded durably yet; approval re-runs this
+    // whole path, so every rule is checked again at execution time.
+    if cfg.manual_approval && !cfg.dry_run && !approved {
+        let mut monitor = state.copy_mint.lock();
+        let Some(profile) = monitor.profiles.get_mut(index) else {
+            return;
+        };
+        if profile.run.as_ref().is_none_or(|r| r.id != id) {
+            return;
+        }
+        if profile.pending_approval.is_some() {
+            event.status = "approvalBusy".into();
+            profile.record(event);
+            return;
+        }
+        profile.pending_approval = Some(PendingApproval {
+            candidate,
+            cfg: cfg.clone(),
+            run_id: id,
+            meta,
+            expires_at: now_unix() + APPROVAL_TTL_SEC,
+        });
+        event.status = "awaitingApproval".into();
+        profile.record(event);
+        return;
+    }
     let (session, wallets, busy, run_key) = {
         let session = state.session.lock();
         let mut monitor = state.copy_mint.lock();
-        let Some(run) = monitor.run.as_mut().filter(|r| r.id == id) else {
+        let Some(profile) = monitor.profiles.get_mut(index) else {
+            return;
+        };
+        let Some(run) = profile.run.as_mut().filter(|r| r.id == id) else {
             return;
         };
         if !session.is_unlocked() {
-            monitor.run = None;
-            monitor.issue = Some("locked");
             drop(monitor);
             drop(session);
-            clear_run_key(state);
+            end_run(state, index, Some("locked"));
             return;
         }
         let present = |i: usize| {
@@ -705,11 +1140,9 @@ async fn attempt(
                 .is_some_and(|a| session.signers.iter().any(|s| s.address() == *a))
         };
         if !(0..cfg.wallets.len()).any(present) {
-            monitor.run = None;
-            monitor.issue = Some("walletsRemoved");
             drop(monitor);
             drop(session);
-            clear_run_key(state);
+            end_run(state, index, Some("walletsRemoved"));
             return;
         }
         let now = Instant::now();
@@ -717,9 +1150,8 @@ async fn attempt(
             return;
         }
         // Eligible wallets from DURABLE run counts (live) — a restart or a
-        // stop/start cannot hand back spent allowance. Dry runs use the
-        // same caps against this run's dry history only via the in-memory
-        // event count below; they never consume live allowance.
+        // stop/start cannot hand back spent allowance. Dry runs never
+        // consume live allowance.
         let run_key = run.key.clone();
         let (run_used, per_wallet_used): (u32, Vec<u32>) = if cfg.dry_run {
             (0, vec![0; cfg.wallets.len()])
@@ -737,7 +1169,7 @@ async fn attempt(
                 .collect();
             (total, per)
         };
-        let slots = if cfg.dry_run {
+        let mut slots = if cfg.dry_run {
             cfg.total_cap / candidate.quantity
         } else {
             cfg.total_cap
@@ -745,6 +1177,9 @@ async fn attempt(
                 .checked_div(candidate.quantity)
                 .unwrap_or(0)
         };
+        if cfg.max_wallets_per_event > 0 {
+            slots = slots.min(cfg.max_wallets_per_event);
+        }
         let wallets: Vec<usize> = (0..cfg.wallets.len())
             .filter(|&i| {
                 present(i)
@@ -755,37 +1190,34 @@ async fn attempt(
             .take(slots as usize)
             .collect();
         if wallets.is_empty() {
-            if !cfg.dry_run && run_used >= cfg.total_cap {
-                monitor.run = None;
-                monitor.issue = Some("limitReached");
-                drop(monitor);
-                drop(session);
-                clear_run_key(state);
+            let limit = !cfg.dry_run && run_used >= cfg.total_cap;
+            drop(monitor);
+            drop(session);
+            if limit {
+                end_run(state, index, Some("limitReached"));
             }
             return;
         }
-        // Cancellable: Stop / STOP ALL trip the token, and the engine checks
-        // it before each wallet's signature and broadcast.
+        // Cancellable: Stop / STOP ALL trip the token, and the engine
+        // checks it before each wallet's signature and broadcast.
         let busy = match MintBusyGuard::try_acquire_cancellable(&state.run_state, &state.run_id) {
             Ok(busy) => busy,
             Err(_) if state.is_halted() => {
-                monitor.run = None;
-                monitor.issue = Some("halted");
                 event.status = "halted".into();
-                monitor.record(event);
+                profile.record(event);
                 drop(monitor);
                 drop(session);
-                clear_run_key(state);
+                end_run(state, index, Some("halted"));
                 return;
             }
             Err(_) => {
                 event.status = "busy".into();
-                monitor.record(event);
+                profile.record(event);
                 return;
             }
         };
         run.cooldown.last = Some(now);
-        monitor.in_flight = true;
+        profile.in_flight = true;
         (session.clone(), wallets, busy, run_key)
     };
     // Record the event durably BEFORE execution: this row is the duplicate
@@ -809,13 +1241,17 @@ async fn attempt(
         }) {
             Ok(BeginEvent::Started(id)) => Some(id),
             Ok(BeginEvent::Duplicate) => {
-                state.copy_mint.lock().in_flight = false;
+                if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+                    p.in_flight = false;
+                }
                 return;
             }
             Err(e) => {
                 if !cfg.dry_run {
                     eprintln!("[copy-mint] ledger begin failed, live attempt aborted: {e}");
-                    state.copy_mint.lock().in_flight = false;
+                    if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+                        p.in_flight = false;
+                    }
                     return;
                 }
                 None
@@ -836,9 +1272,17 @@ async fn attempt(
                         .unwrap_or(alloy_primitives::U256::ZERO),
                     cfg.per_wallet_cap,
                     cfg.total_cap,
+                    chain_id,
+                    if cfg.max_event_spend.is_empty() {
+                        None
+                    } else {
+                        minter_core::amount::eth_to_wei(&cfg.max_event_spend).ok()
+                    },
                 ))),
                 _ => {
-                    state.copy_mint.lock().in_flight = false;
+                    if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
+                        p.in_flight = false;
+                    }
                     return;
                 }
             }
@@ -899,7 +1343,12 @@ async fn attempt(
         }
     }
     if cancel.load(Ordering::SeqCst) {
-        event.status = if state.is_halted() { "halted" } else { "stopped" }.into();
+        event.status = if state.is_halted() {
+            "halted"
+        } else {
+            "stopped"
+        }
+        .into();
     }
     if let (Some(ledger), Some(event_id)) = (&ledger, event_id) {
         ledger.finish_event(event_id, &event.status, now_unix());
@@ -912,17 +1361,16 @@ async fn attempt(
         && ledger
             .as_ref()
             .is_some_and(|l| l.run_nfts(&run_key, None).unwrap_or(0) >= cfg.total_cap);
-    let mut monitor = state.copy_mint.lock();
-    monitor.in_flight = false;
-    if exhausted && monitor.run.as_ref().is_some_and(|r| r.id == id) {
-        monitor.run = None;
-        monitor.issue = Some("limitReached");
-        drop(monitor);
-        clear_run_key(state);
-        state.copy_mint.lock().record(event);
-        return;
+    {
+        let mut monitor = state.copy_mint.lock();
+        if let Some(profile) = monitor.profiles.get_mut(index) {
+            profile.in_flight = false;
+            profile.record(event);
+        }
     }
-    monitor.record(event);
+    if exhausted {
+        end_run(state, index, Some("limitReached"));
+    }
 }
 
 #[cfg(test)]
@@ -1061,18 +1509,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(v["config"]["dryRun"], true);
-        assert!(path(&state).exists());
+        assert_eq!(v["profiles"][0]["config"]["dryRun"], true);
+        assert!(config_path(&state).exists());
         let mut restarted = Monitor::default();
-        let persisted = restarted.load(path(&state)).unwrap();
+        restarted.ensure_loaded(config_path(&state)).unwrap();
+        let persisted = restarted.profiles[0].config.clone().unwrap();
         assert_eq!(persisted.watch.len(), 1);
         assert_eq!(format!("{:?}", persisted.watch[0]), WATCH);
         assert!(persisted.dry_run);
-        assert!(restarted.run.is_none());
+        assert!(restarted.profiles[0].run.is_none());
         let v = dispatch(state.clone(), "copy_mint_start", json!({}))
             .await
             .unwrap();
-        assert_eq!(v["running"], true);
+        assert_eq!(v["profiles"][0]["running"], true);
 
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1081,25 +1530,25 @@ mod tests {
             .route("/", post(mock_rpc))
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let cfg = state.copy_mint.lock().config.clone().unwrap();
-        poll(&state, &rpc, &cfg, 1, None).await.unwrap();
+        let cfg = state.copy_mint.lock().profiles[0].config.clone().unwrap();
+        poll(&state, &rpc, &cfg, 0, 1, None).await.unwrap();
         assert_eq!(
-            state.copy_mint.lock().run.as_ref().unwrap().next_block,
+            state.copy_mint.lock().profiles[0].run.as_ref().unwrap().next_block,
             Some(0x13)
         );
         assert_eq!(calls.lock().len(), 2);
-        poll(&state, &rpc, &cfg, 1, Some(0x10)).await.unwrap();
+        poll(&state, &rpc, &cfg, 0, 1, Some(0x10)).await.unwrap();
 
         let v = dispatch(state.clone(), "copy_mint_status", json!({}))
             .await
             .unwrap();
-        assert_eq!(v["used"], 0, "dry runs never consume live allowance");
-        assert_eq!(v["running"], true);
-        assert_eq!(v["events"][0]["sourceTx"], TX);
-        assert_eq!(v["events"][0]["results"][0]["address"], wallet);
-        assert_eq!(v["events"][0]["results"][0]["gasUsed"], 0x12345);
-        assert_eq!(v["events"][0]["results"][0]["status"], "dry_run_ok");
-        assert!(v["events"][0]["results"][0]["txHash"].is_null());
+        assert_eq!(v["profiles"][0]["used"], 0, "dry runs never consume live allowance");
+        assert_eq!(v["profiles"][0]["running"], true);
+        assert_eq!(v["profiles"][0]["events"][0]["sourceTx"], TX);
+        assert_eq!(v["profiles"][0]["events"][0]["results"][0]["address"], wallet);
+        assert_eq!(v["profiles"][0]["events"][0]["results"][0]["gasUsed"], 0x12345);
+        assert_eq!(v["profiles"][0]["events"][0]["results"][0]["status"], "dry_run_ok");
+        assert!(v["profiles"][0]["events"][0]["results"][0]["txHash"].is_null());
 
         let calls = calls.lock();
         assert!(!calls
@@ -1181,8 +1630,8 @@ mod tests {
                     ..Config::default()
                 }
             };
-            state.copy_mint.lock().config = Some(cfg.clone());
-            super::start(&state, "").unwrap();
+            state.copy_mint.lock().profiles[0].config = Some(cfg.clone());
+            super::start(&state, 0, "").unwrap();
             let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let rpc = RpcClient::new(vec![format!("http://{}", listener.local_addr().unwrap())]);
@@ -1200,12 +1649,12 @@ mod tests {
         }
 
         async fn poll(&self, next: u64) -> Result<bool, &'static str> {
-            poll(&self.state, &self.rpc, &self.cfg, 1, Some(next)).await
+            poll(&self.state, &self.rpc, &self.cfg, 0, 1, Some(next)).await
         }
 
         fn next_block(&self) -> u64 {
             let monitor = self.state.copy_mint.lock();
-            monitor.run.as_ref().unwrap().next_block.unwrap()
+            monitor.profiles[0].run.as_ref().unwrap().next_block.unwrap()
         }
 
         fn params(&self, method: &str) -> Vec<Value> {
@@ -1230,7 +1679,7 @@ mod tests {
     impl Drop for Harness {
         fn drop(&mut self) {
             self.server.abort();
-            let dir = path(&self.state);
+            let dir = config_path(&self.state);
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         }
     }
@@ -1246,7 +1695,7 @@ mod tests {
         assert_eq!(h.next_block(), 121);
         let expected: Vec<Value> = (101..=120).map(|n| json!(format!("0x{n:x}"))).collect();
         assert_eq!(h.params("eth_getBlockByNumber"), expected);
-        let status = status(&h.state).unwrap();
+        let status = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
         assert_eq!(status.events.len(), 1);
         assert_eq!(status.events[0].results.len(), 2);
     }
@@ -1257,7 +1706,7 @@ mod tests {
         h.remove_wallet(0);
         h.poll(101).await.unwrap();
         let remaining = format!("{:?}", h.cfg.wallets[1]);
-        let status = status(&h.state).unwrap();
+        let status = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
         assert_eq!(status.used, 0, "dry run spends no live allowance");
         assert_eq!(status.events[0].status, "completed");
         assert_eq!(status.events[0].results.len(), 1);
@@ -1276,7 +1725,7 @@ mod tests {
         h.remove_wallet(0);
         h.remove_wallet(1);
         h.poll(101).await.unwrap();
-        let status = status(&h.state).unwrap();
+        let status = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
         assert!(!status.running);
         assert_eq!(status.issue, Some("walletsRemoved"));
         assert_eq!(status.used, 0);
@@ -1314,7 +1763,7 @@ mod tests {
         cfg.allow = vec![TARGET.parse().unwrap()];
         cfg.detection = "pending".into();
         cfg.cooldown_sec = 1;
-        h.state.copy_mint.lock().config = Some(cfg.clone());
+        h.state.copy_mint.lock().profiles[0].config = Some(cfg.clone());
         // Point the harness RPC at the pending mock instead.
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1324,8 +1773,8 @@ mod tests {
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        handle_pending(&h.state, &rpc, &cfg, 1, TX).await;
-        let st = status(&h.state).unwrap();
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, TX).await;
+        let st = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
         assert_eq!(st.events.len(), 1);
         assert_eq!(st.events[0].status, "completed");
         assert_eq!(st.events[0].source_block, None, "pending has no block yet");
@@ -1333,8 +1782,8 @@ mod tests {
         assert_eq!(st.events[0].results[0].status, "dry_run_ok");
 
         // Same hash again: in-memory dedupe, no second event.
-        handle_pending(&h.state, &rpc, &cfg, 1, TX).await;
-        assert_eq!(status(&h.state).unwrap().events.len(), 1);
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, TX).await;
+        assert_eq!(status(&h.state).unwrap().profiles[0].events.len(), 1);
         assert!(!calls
             .lock()
             .iter()
@@ -1367,19 +1816,19 @@ mod tests {
             session.signers.push(signer);
             cfg
         };
-        state.copy_mint.lock().config = Some(cfg);
-        assert!(!status(&state).unwrap().running);
-        assert!(start(&state, "").is_err());
+        state.copy_mint.lock().profiles[0].config = Some(cfg);
+        assert!(!status(&state).unwrap().profiles[0].running);
+        assert!(start(&state, 0, "").is_err());
         assert_eq!(
-            start(&state, "wrong").err().as_deref(),
+            start(&state, 0, "wrong").err().as_deref(),
             Some("copy.liveConfirmRequired")
         );
-        assert!(start(&state, "LIVE").unwrap().running);
+        assert!(start(&state, 0, "LIVE").unwrap().profiles[0].running);
         state.session.lock().lock();
         on_vault_lock(&state);
-        assert!(!status(&state).unwrap().running);
-        assert_eq!(status(&state).unwrap().issue, Some("locked"));
-        assert!(start(&state, "LIVE").is_err());
+        assert!(!status(&state).unwrap().profiles[0].running);
+        assert_eq!(status(&state).unwrap().profiles[0].issue, Some("locked"));
+        assert!(start(&state, 0, "LIVE").is_err());
     }
 
     /// Phase 2 end-to-end (mock chain, no real funds): a live attempt
@@ -1459,8 +1908,8 @@ mod tests {
             cooldown_sec: 1,
             ..Config::default()
         };
-        state.copy_mint.lock().config = Some(cfg.clone());
-        start(&state, "LIVE").unwrap();
+        state.copy_mint.lock().profiles[0].config = Some(cfg.clone());
+        start(&state, 0, "LIVE").unwrap();
 
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1468,7 +1917,7 @@ mod tests {
         let app = Router::new().route("/", post(live_rpc)).with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        poll(&state, &rpc, &cfg, 1, Some(0x10)).await.unwrap();
+        poll(&state, &rpc, &cfg, 0, 1, Some(0x10)).await.unwrap();
         let sends = |calls: &Arc<parking_lot::Mutex<Vec<Value>>>| {
             calls
                 .lock()
@@ -1477,7 +1926,7 @@ mod tests {
                 .count()
         };
         assert_eq!(sends(&calls), 1, "first live attempt broadcast once");
-        let st = status(&state).unwrap();
+        let st = status(&state).unwrap().profiles.into_iter().next().unwrap();
         assert_eq!(st.used, 1);
         assert_eq!(st.daily_used, "0.0021");
         assert_eq!(st.events[0].results[0].status, "confirmed");
@@ -1486,11 +1935,11 @@ mod tests {
         // and ledger persist; the same source mint is a duplicate.
         drop(state);
         let (state, _wallet) = make_state(&dir);
-        state.copy_mint.lock().config = Some(cfg.clone());
-        start(&state, "LIVE").unwrap();
-        poll(&state, &rpc, &cfg, 1, Some(0x10)).await.unwrap();
+        state.copy_mint.lock().profiles[0].config = Some(cfg.clone());
+        start(&state, 0, "LIVE").unwrap();
+        poll(&state, &rpc, &cfg, 0, 1, Some(0x10)).await.unwrap();
         assert_eq!(sends(&calls), 1, "duplicate source mint never re-sent");
-        let st = status(&state).unwrap();
+        let st = status(&state).unwrap().profiles.into_iter().next().unwrap();
         assert_eq!(st.used, 1, "run allowance survived restart");
         assert_eq!(st.daily_used, "0.0021", "daily spending survived restart");
         assert_eq!(st.events.len(), 1, "durable history, no duplicate event");
@@ -1498,7 +1947,7 @@ mod tests {
         // A different source mint would reserve another 0.0021 and exceed
         // the 0.003 daily cap: rejected before signing, nothing sent.
         let ledger = state.ledger().unwrap();
-        let run_key = load_run_key(&state).unwrap();
+        let run_key = load_run_keys(&state).into_values().next().unwrap();
         let mut ev = crate::copy_ledger::NewEvent {
             chain_id: 1,
             chain: "ethereum",
@@ -1533,10 +1982,98 @@ mod tests {
                 minter_core::amount::eth_to_wei("0.003").unwrap(),
                 cfg.per_wallet_cap,
                 cfg.total_cap,
+                1,
+                None,
             )
             .unwrap_err();
         assert!(err.contains("daily spending cap"), "{err}");
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 5 Manual Approval: detection parks the mint, nothing is
+    /// reserved or recorded durably, reject clears it with a history row.
+    #[tokio::test]
+    async fn manual_approval_parks_mint_until_operator_decides() {
+        let h = Harness::start("manual", 1).await;
+        stop(&h.state, 0);
+        let mut cfg = h.cfg.clone();
+        cfg.dry_run = false;
+        cfg.manual_approval = true;
+        cfg.allow = vec![TARGET.parse().unwrap()];
+        cfg.daily_spend_cap = "1".into();
+        cfg.cooldown_sec = 1;
+        h.state.copy_mint.lock().profiles[0].config = Some(cfg.clone());
+        start(&h.state, 0, "LIVE").unwrap();
+        let run_id = h.state.copy_mint.lock().profiles[0].run.as_ref().unwrap().id;
+        let candidate = Candidate::from_transaction(&fixture_tx(), &cfg).unwrap();
+        attempt(
+            &h.state,
+            &h.rpc,
+            &cfg,
+            0,
+            run_id,
+            candidate,
+            AttemptMeta {
+                source_block: Some(0x10),
+                detected_at_ms: now_unix_ms(),
+                pending: false,
+            },
+            false,
+        )
+        .await;
+        let st = status(&h.state).unwrap();
+        let profile = &st.profiles[0];
+        assert!(profile.pending_approval.is_some(), "mint parked for approval");
+        assert_eq!(profile.events[0].status, "awaitingApproval");
+        assert!(
+            !h.state.ledger().unwrap().seen(1, TX).unwrap(),
+            "no durable event before approval"
+        );
+        assert!(h.params("eth_sendRawTransaction").is_empty());
+        let st = reject(&h.state, 0).unwrap();
+        assert!(st.profiles[0].pending_approval.is_none());
+        assert_eq!(st.profiles[0].events[0].status, "rejected");
+    }
+
+    /// Phase 5 profiles: legacy single-config file loads as one profile;
+    /// add/remove works and the last profile cannot be removed.
+    #[test]
+    fn profiles_legacy_load_add_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "minter-copy-profiles-{}-{}",
+            std::process::id(),
+            crate::state::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Arc::new(crate::host::NullHost), dir.clone());
+        // Legacy format: one bare Config object.
+        let legacy = Config {
+            chain: "base".into(),
+            ..Config::default()
+        };
+        std::fs::write(
+            config_path(&state),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let st = status(&state).unwrap();
+        assert_eq!(st.profiles.len(), 1);
+        assert_eq!(st.profiles[0].config.chain, "base");
+        assert!(!st.profiles[0].config.profile_id.is_empty());
+        let st = add_profile(&state).unwrap();
+        assert_eq!(st.profiles.len(), 2);
+        let st = remove_profile(&state, 1).unwrap();
+        assert_eq!(st.profiles.len(), 1);
+        assert!(remove_profile(&state, 0).is_err());
+        // Persisted in the new format and reloadable.
+        let mut restarted = Monitor::default();
+        restarted.ensure_loaded(config_path(&state)).unwrap();
+        assert_eq!(restarted.profiles.len(), 1);
+        assert_eq!(
+            restarted.profiles[0].config.as_ref().unwrap().chain,
+            "base"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -67,6 +67,7 @@ pub async fn dispatch(st: Arc<AppState>, cmd: &str, v: Value) -> Result<Value, S
     if !READ_ONLY_COMMANDS.contains(&cmd) {
         st.touch_activity();
     }
+    let st_arc = Arc::clone(&st);
     let st = &st;
 
     match cmd {
@@ -169,14 +170,30 @@ pub async fn dispatch(st: Arc<AppState>, cmd: &str, v: Value) -> Result<Value, S
         }
         "copy_mint_status" => j!(crate::copy_mint::status(st)?),
         "copy_mint_save" => {
-            let (input,) = args!(v, { input: minter_core::copy_mint::Config });
-            j!(crate::copy_mint::save(st, input)?)
+            let (index, input) = args!(v, { index: Option<usize>, input: minter_core::copy_mint::Config });
+            j!(crate::copy_mint::save(st, index.unwrap_or(0), input)?)
         }
         "copy_mint_start" => {
-            let (confirm,) = args!(v, { confirm: Option<String> });
-            j!(crate::copy_mint::start(st, confirm.as_deref().unwrap_or_default())?)
+            let (index, confirm) = args!(v, { index: Option<usize>, confirm: Option<String> });
+            j!(crate::copy_mint::start(st, index.unwrap_or(0), confirm.as_deref().unwrap_or_default())?)
         }
-        "copy_mint_stop" => j!(crate::copy_mint::stop(st)),
+        "copy_mint_stop" => {
+            let (index,) = args!(v, { index: Option<usize> });
+            j!(crate::copy_mint::stop(st, index.unwrap_or(0)))
+        }
+        "copy_mint_add_profile" => j!(crate::copy_mint::add_profile(st)?),
+        "copy_mint_remove_profile" => {
+            let (index,) = args!(v, { index: Option<usize> });
+            j!(crate::copy_mint::remove_profile(st, index.unwrap_or(0))?)
+        }
+        "copy_mint_approve" => {
+            let (index,) = args!(v, { index: Option<usize> });
+            j!(crate::copy_mint::approve(Arc::clone(&st_arc), index.unwrap_or(0))?)
+        }
+        "copy_mint_reject" => {
+            let (index,) = args!(v, { index: Option<usize> });
+            j!(crate::copy_mint::reject(st, index.unwrap_or(0))?)
+        }
 
         // ---- emergency STOP ALL (smart-copy-engine) -----------------------
         "halt_status" => j!(crate::halt::status(st)),

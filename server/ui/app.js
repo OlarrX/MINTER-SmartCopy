@@ -1286,8 +1286,10 @@ async function refreshHomeNow() {
       ? [mint.slug, mint.phaseLabel || mint.stage].filter(Boolean).join(" · ")
       : t("home.nowIdle");
 
-  const copyState = t(copy?.running ? "home.nowRunning" : "home.nowStopped");
-  const watched = t("home.nowWatched").replace("{count}", copy?.config?.watch?.length ?? 0);
+  const copyRunning = copy?.profiles?.some((p) => p.running);
+  const copyState = t(copyRunning ? "home.nowRunning" : "home.nowStopped");
+  const watchedCount = copy?.profiles?.reduce((n, p) => n + (p.config?.watch?.length ?? 0), 0) ?? 0;
+  const watched = t("home.nowWatched").replace("{count}", watchedCount);
   $("home-now-copy-value").textContent = copy ? `${copyState} · ${watched}` : "—";
 
   const next = (feed?.drops || []).filter((drop) => !calDropSoldOut(drop))
@@ -1490,47 +1492,96 @@ invokeSafe("get_status", undefined, { quiet: true }).then((s) => {
 let copyDirty = false;
 let copyPending = false;
 let copyVersion = 0;
+let copyState = null;
+let copyIndex = 0;
+let copyWallets = [];
+
+function copyProfile() {
+  return copyState?.profiles?.[copyIndex] || copyState?.profiles?.[0] || null;
+}
+
+function copyModeOf(config) {
+  if (config.dryRun) return "dry";
+  if (config.manualApproval) return "manual";
+  if (config.detection === "pending") return "fast";
+  return "automatic";
+}
 
 function renderCopyMint(state) {
-  const active = state.running || state.inFlight;
+  copyState = state;
+  if (copyIndex >= state.profiles.length) copyIndex = 0;
+  const profile = copyProfile();
+  if (!profile) return;
+  const select = $("copy-profile");
+  select.replaceChildren(...state.profiles.map((p, i) => {
+    const label = (p.config.name || ("Profile " + (i + 1))) + " · " + p.config.chain + (p.running ? " ●" : "");
+    return new Option(label, String(i), false, i === copyIndex);
+  }));
+  $("copy-remove-profile").disabled = state.profiles.length <= 1 || profile.running || copyPending;
+  $("copy-add-profile").disabled = copyPending || state.profiles.length >= 8;
+  const active = profile.running || profile.inFlight;
   $("copy-fields").disabled = active || copyPending;
   $("copy-save").disabled = active || copyPending;
   $("copy-start").disabled = active || copyPending || copyDirty;
-  $("copy-stop").disabled = !state.running || copyPending;
-  const status = state.issue || (state.inFlight ? "inFlight" : state.running ? "running" : "stopped");
-  const daily = state.dailyCap
-    ? " · " + t("copy.dailyUsed") + " " + state.dailyUsed + "/" + state.dailyCap
+  $("copy-stop").disabled = !profile.running || copyPending;
+  const status = profile.issue || (profile.inFlight ? "inFlight" : profile.running ? "running" : "stopped");
+  const daily = profile.dailyCap
+    ? " · " + t("copy.dailyUsed") + " " + profile.dailyUsed + "/" + profile.dailyCap
     : "";
   const ledger = state.ledgerError ? " · ⚠ " + state.ledgerError : "";
-  const feed = state.config.detection && state.config.detection !== "poll"
-    ? " · " + t("copy.feed") + " " + t(state.wsConnected ? "copy.feedOn" : "copy.feedOff")
+  const feed = profile.config.detection && profile.config.detection !== "poll"
+    ? " · " + t("copy.feed") + " " + t(profile.wsConnected ? "copy.feedOn" : "copy.feedOff")
     : "";
-  const block = state.lastBlock != null ? " · " + t("copy.block") + " " + state.lastBlock : "";
-  $("copy-status").textContent = t("copy." + status) + " · " + state.used + "/" + state.config.totalCap + daily + feed + block + ledger;
-  $("copy-events").replaceChildren(...state.events.map((event) => {
+  const block = profile.lastBlock != null ? " · " + t("copy.block") + " " + profile.lastBlock : "";
+  $("copy-status").textContent = t("copy." + status) + " · " + profile.used + "/" + profile.config.totalCap + daily + feed + block + ledger;
+  const approval = profile.pendingApproval;
+  $("copy-approval").classList.toggle("hidden", !approval);
+  if (approval) {
+    const seconds = Math.max(0, approval.expiresAt - Math.floor(Date.now() / 1000));
+    $("copy-approval-text").textContent = t("copy.approvalText")
+      .replace("{quantity}", approval.quantity)
+      .replace("{contract}", approval.contract)
+      .replace("{value}", approval.value)
+      .replace("{seconds}", seconds)
+      + " · " + approval.sourceTx;
+    $("copy-approve").disabled = copyPending;
+    $("copy-reject").disabled = copyPending;
+  }
+  $("copy-events").replaceChildren(...profile.events.map((event) => {
     const li = document.createElement("li");
     const details = event.results.map((row) =>
       [row.address, row.status, row.txHash, row.gasUsed == null ? "" : row.gasUsed + " gas"].filter(Boolean).join(" ")
     ).join("; ");
+    const where = event.sourceBlock != null ? t("copy.block") + " " + event.sourceBlock
+      : event.detectedAtMs ? "pending" : "";
     li.textContent = [new Date(event.at * 1000).toLocaleTimeString(), event.dryRun ? t("copy.dry") : "LIVE",
-      t("copy." + event.status), "×" + event.quantity, event.contract, event.sourceTx, details].filter(Boolean).join(" · ");
+      t("copy." + event.status), "×" + event.quantity, where, event.contract, event.sourceTx, details].filter(Boolean).join(" · ");
     return li;
   }));
 }
 
 function fillCopyMint(config, wallets) {
+  copyWallets = wallets;
   const chain = $("copy-chain");
   chain.replaceChildren(...Array.from($("raw-chain").options).filter((o) => o.value).map((o) => o.cloneNode(true)));
   if (!Array.from(chain.options).some((o) => o.value === config.chain)) chain.add(new Option(config.chain, config.chain));
   chain.value = config.chain;
   $("copy-wallets").replaceChildren(...[...new Set(wallets.map((w) => w.address.toLowerCase()).concat(config.wallets.map((w) => w.toLowerCase())))]
     .map((address) => new Option(address, address, false, config.wallets.some((w) => w.toLowerCase() === address))));
+  const meta = new Map((config.watchMeta || []).map((m) => [m.address.toLowerCase(), m]));
+  const watchLines = config.watch.map((address) => {
+    const m = meta.get(address.toLowerCase());
+    return address + (m?.label ? " | " + m.label : "") + (m && !m.enabled ? " | off" : "");
+  }).join("\n");
   for (const [id, value] of Object.entries({
-    watch: config.watch.join("\n"), allow: config.allow.join("\n"), deny: config.deny.join("\n"),
-    price: config.maxValue, "daily-cap": config.dailySpendCap || "", "wallet-cap": config.perWalletCap, "total-cap": config.totalCap, cooldown: config.cooldownSec,
-    detection: config.detection || "poll", depth: config.confirmationDepth ?? 2, "ws-url": config.wsUrl || ""
+    name: config.name || "", watch: watchLines, allow: config.allow.join("\n"), deny: config.deny.join("\n"),
+    price: config.maxValue, "daily-cap": config.dailySpendCap || "", "wallet-cap": config.perWalletCap,
+    "total-cap": config.totalCap, cooldown: config.cooldownSec,
+    detection: config.detection || "poll", depth: config.confirmationDepth ?? 2, "ws-url": config.wsUrl || "",
+    "max-price-nft": config.maxPricePerNft || "", "max-gas-fee": config.maxGasFee || "",
+    "max-event-spend": config.maxEventSpend || "", "max-wallets-event": config.maxWalletsPerEvent || 0,
+    mode: copyModeOf(config)
   })) $("copy-" + id).value = value;
-  $("copy-dry").checked = config.dryRun;
 }
 
 async function loadCopyMint() {
@@ -1541,7 +1592,9 @@ async function loadCopyMint() {
   $("copy-save").disabled = $("copy-start").disabled = $("copy-stop").disabled = true;
   try {
     const [state, wallets] = await Promise.all([invoke("copy_mint_status"), invoke("list_wallets")]);
-    fillCopyMint(state.config, wallets);
+    copyState = state;
+    if (copyIndex >= state.profiles.length) copyIndex = 0;
+    fillCopyMint(copyProfile().config, wallets);
     copyDirty = false;
     copyPending = false;
     renderCopyMint(state);
@@ -1582,30 +1635,72 @@ $("copy-form").addEventListener("input", () => {
   copyDirty = true;
   $("copy-start").disabled = true;
 });
+$("copy-profile").addEventListener("change", () => {
+  copyIndex = Number($("copy-profile").value) || 0;
+  copyDirty = false;
+  if (copyState) {
+    fillCopyMint(copyProfile().config, copyWallets);
+    renderCopyMint(copyState);
+  }
+});
+$("copy-add-profile").addEventListener("click", async () => {
+  await copyMintAction("copy_mint_add_profile");
+  copyIndex = (copyState?.profiles.length || 1) - 1;
+  if (copyState) { fillCopyMint(copyProfile().config, copyWallets); renderCopyMint(copyState); }
+});
+$("copy-remove-profile").addEventListener("click", async () => {
+  await copyMintAction("copy_mint_remove_profile", { index: copyIndex });
+  copyIndex = 0;
+  if (copyState) { fillCopyMint(copyProfile().config, copyWallets); renderCopyMint(copyState); }
+});
+$("copy-approve").addEventListener("click", () => copyMintAction("copy_mint_approve", { index: copyIndex }));
+$("copy-reject").addEventListener("click", () => copyMintAction("copy_mint_reject", { index: copyIndex }));
 $("copy-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const addresses = (id) => $("copy-" + id).value.split(/[\s,]+/).filter(Boolean);
-  copyMintAction("copy_mint_save", { input: {
+  const watch = [];
+  const watchMeta = [];
+  for (const line of $("copy-watch").value.split("\n")) {
+    const parts = line.split("|").map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) continue;
+    const address = parts[0].split(/[\s,]+/)[0];
+    watch.push(address);
+    const off = parts.some((p) => p.toLowerCase() === "off");
+    const label = parts.slice(1).filter((p) => p.toLowerCase() !== "off").join(" | ");
+    if (label || off) watchMeta.push({ address, label, enabled: !off });
+  }
+  const mode = $("copy-mode").value;
+  let detection = $("copy-detection").value;
+  if (mode === "fast") detection = "pending";
+  else if (detection === "pending") detection = "newheads";
+  copyMintAction("copy_mint_save", { index: copyIndex, input: {
+    profileId: copyProfile()?.config.profileId || "",
+    name: $("copy-name").value.trim(),
     chain: $("copy-chain").value,
-    watch: addresses("watch"), allow: addresses("allow"), deny: addresses("deny"),
+    watch, watchMeta, allow: addresses("allow"), deny: addresses("deny"),
     wallets: Array.from($("copy-wallets").selectedOptions, (o) => o.value),
     maxValue: $("copy-price").value,
     dailySpendCap: $("copy-daily-cap").value,
     perWalletCap: Number($("copy-wallet-cap").value),
     totalCap: Number($("copy-total-cap").value),
     cooldownSec: Number($("copy-cooldown").value),
-    detection: $("copy-detection").value,
+    detection,
     confirmationDepth: Number($("copy-depth").value),
     wsUrl: $("copy-ws-url").value.trim(),
-    dryRun: $("copy-dry").checked
+    maxPricePerNft: $("copy-max-price-nft").value.trim(),
+    maxGasFee: $("copy-max-gas-fee").value.trim(),
+    maxEventSpend: $("copy-max-event-spend").value.trim(),
+    maxWalletsPerEvent: Number($("copy-max-wallets-event").value) || 0,
+    manualApproval: mode === "manual",
+    dryRun: mode === "dry"
   } });
 });
 $("copy-start").addEventListener("click", () => {
   if (copyDirty) return;
-  const confirm = $("copy-dry").checked ? "" : window.prompt(t("copy.confirm"));
-  if (confirm !== null) copyMintAction("copy_mint_start", { confirm });
+  const confirm = $("copy-mode").value === "dry" ? "" : window.prompt(t("copy.confirm"));
+  if (confirm !== null) copyMintAction("copy_mint_start", { index: copyIndex, confirm });
 });
-$("copy-stop").addEventListener("click", () => copyMintAction("copy_mint_stop"));
+$("copy-stop").addEventListener("click", () => copyMintAction("copy_mint_stop", { index: copyIndex }));
 setInterval(refreshCopyMint, 3000);
 
 // ---- Emergency STOP ALL (smart-copy-engine) ------------------------------

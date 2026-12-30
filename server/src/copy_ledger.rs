@@ -112,6 +112,7 @@ fn wei(s: &str) -> U256 {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerEvent {
+    pub chain_id: u64,
     pub at: u64,
     pub source_tx: String,
     pub contract: String,
@@ -282,7 +283,6 @@ impl CopyLedger {
             .map_err(|e| format!("safety ledger read failed: {e}"))
     }
 
-    /// Wei counted against today's cap: every reservation not released.
     /// Phase 4: has this watched wallet's nonce already been copied on
     /// this chain (under any hash)? A replaced/cancelled source mint gets
     /// a new hash but keeps its nonce; copying both would double-spend
@@ -305,15 +305,20 @@ impl CopyLedger {
             .map_err(|e| format!("safety ledger read failed: {e}"))
     }
 
-    pub fn spent_on(&self, day: &str) -> Result<U256, String> {
+    /// Wei counted against today's cap on ONE chain (Phase 5: daily caps
+    /// are per network/currency — 0.1 ETH on Ethereum and 0.1 MATIC on
+    /// Polygon are different money and must not share one budget).
+    pub fn spent_on(&self, day: &str, chain_id: u64) -> Result<U256, String> {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT reserved_wei FROM copy_attempts WHERE day=?1 AND state != 'released'",
+                "SELECT a.reserved_wei FROM copy_attempts a
+                 JOIN copy_events e ON e.id = a.event_id
+                 WHERE a.day=?1 AND a.state != 'released' AND e.chain_id=?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![day], |r| r.get::<_, String>(0))
+            .query_map(params![day, chain_id as i64], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut total = U256::ZERO;
         for row in rows {
@@ -353,6 +358,8 @@ impl CopyLedger {
         daily_cap_wei: U256,
         per_wallet_cap: u32,
         total_cap: u32,
+        chain_id: u64,
+        event_cap_wei: Option<U256>,
     ) -> Result<(), String> {
         let reserved = value_wei
             .checked_add(fee_upper_wei)
@@ -362,14 +369,16 @@ impl CopyLedger {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("safety ledger unavailable: {e}"))?;
 
-        // Daily cap (all chains share the operator's one daily budget).
+        // Daily cap for THIS chain only (per-network budget, Phase 5).
         let mut stmt = tx
             .prepare(
-                "SELECT reserved_wei FROM copy_attempts WHERE day=?1 AND state != 'released'",
+                "SELECT a.reserved_wei FROM copy_attempts a
+                 JOIN copy_events e ON e.id = a.event_id
+                 WHERE a.day=?1 AND a.state != 'released' AND e.chain_id=?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![day], |r| r.get::<_, String>(0))
+            .query_map(params![day, chain_id as i64], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut spent = U256::ZERO;
         for row in rows {
@@ -401,6 +410,33 @@ impl CopyLedger {
         }
         if count(None)? + quantity as i64 > total_cap as i64 {
             return Err("total NFT limit for this run reached".into());
+        }
+
+        // Per-event spend cap (Smart Copy Rule): this event's reservations
+        // across all wallets, value + worst-case gas.
+        if let Some(event_cap) = event_cap_wei {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT reserved_wei FROM copy_attempts
+                     WHERE event_id=?1 AND state != 'released'",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![event_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let mut event_spent = U256::ZERO;
+            for row in rows {
+                event_spent =
+                    event_spent.saturating_add(wei(&row.map_err(|e| e.to_string())?));
+            }
+            drop(stmt);
+            if event_spent.saturating_add(reserved) > event_cap {
+                return Err(format!(
+                    "per-event spending cap reached ({} of {} native for this mint)",
+                    minter_core::amount::wei_to_eth_string(event_spent),
+                    minter_core::amount::wei_to_eth_string(event_cap)
+                ));
+            }
         }
 
         tx.execute(
@@ -513,7 +549,7 @@ impl CopyLedger {
         let mut stmt = conn
             .prepare(
                 "SELECT id, created_at, source_tx, contract, dry_run, quantity, status,
-                        source_block, detected_at_ms
+                        source_block, detected_at_ms, chain_id
                  FROM copy_events ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -522,6 +558,7 @@ impl CopyLedger {
                 Ok((
                     r.get::<_, i64>(0)?,
                     LedgerEvent {
+                        chain_id: r.get::<_, i64>(9)? as u64,
                         at: r.get::<_, i64>(1)? as u64,
                         source_tx: r.get(2)?,
                         contract: r.get(3)?,
@@ -572,9 +609,12 @@ pub struct LedgerBudget {
     daily_cap_wei: U256,
     per_wallet_cap: u32,
     total_cap: u32,
+    chain_id: u64,
+    event_cap_wei: Option<U256>,
 }
 
 impl LedgerBudget {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ledger: Arc<CopyLedger>,
         event_id: i64,
@@ -582,6 +622,8 @@ impl LedgerBudget {
         daily_cap_wei: U256,
         per_wallet_cap: u32,
         total_cap: u32,
+        chain_id: u64,
+        event_cap_wei: Option<U256>,
     ) -> Self {
         Self {
             ledger,
@@ -590,6 +632,8 @@ impl LedgerBudget {
             daily_cap_wei,
             per_wallet_cap,
             total_cap,
+            chain_id,
+            event_cap_wei,
         }
     }
 }
@@ -619,6 +663,8 @@ impl PersistentBudget for LedgerBudget {
             self.daily_cap_wei,
             self.per_wallet_cap,
             self.total_cap,
+            self.chain_id,
+            self.event_cap_wei,
         )
     }
 
@@ -722,30 +768,30 @@ mod tests {
         let cap = U256::from(100u64);
         let e1 = started(&l, "0x1", "run-1");
         l.reserve_attempt(e1, "run-1", "0xw1", 1, U256::from(40u64), U256::from(20u64),
-                          &day, 1_800_000_000, cap, 5, 5)
+                          &day, 1_800_000_000, cap, 5, 5, 8453, None)
             .unwrap();
         // 60 reserved; another 60 would exceed 100.
         let e2 = started(&l, "0x2", "run-1");
         assert!(l
             .reserve_attempt(e2, "run-1", "0xw2", 1, U256::from(40u64), U256::from(20u64),
-                             &day, 1_800_000_000, cap, 5, 5)
+                             &day, 1_800_000_000, cap, 5, 5, 8453, None)
             .unwrap_err()
             .contains("daily spending cap"));
         // A new day has fresh headroom.
         l.reserve_attempt(e2, "run-1", "0xw2", 1, U256::from(40u64), U256::from(20u64),
-                          "2027-01-16", 1_800_086_400, cap, 5, 5)
+                          "2027-01-16", 1_800_086_400, cap, 5, 5, 8453, None)
             .unwrap();
         // Release (never broadcast) returns today's headroom.
         l.release_attempt(e1, "0xw1");
-        assert_eq!(l.spent_on(&day).unwrap(), U256::ZERO);
+        assert_eq!(l.spent_on(&day, 8453).unwrap(), U256::ZERO);
         let e3 = started(&l, "0x3", "run-1");
         l.reserve_attempt(e3, "run-1", "0xw1", 1, U256::from(90u64), U256::from(10u64),
-                          &day, 1_800_000_100, cap, 5, 5)
+                          &day, 1_800_000_100, cap, 5, 5, 8453, None)
             .unwrap();
         drop(l);
         // Restart: the day's spending is still counted.
         let l = CopyLedger::open(&path).unwrap();
-        assert_eq!(l.spent_on(&day).unwrap(), cap);
+        assert_eq!(l.spent_on(&day, 8453).unwrap(), cap);
     }
 
     #[test]
@@ -756,7 +802,7 @@ mod tests {
         for (i, tx) in ["0xa", "0xb", "0xc"].iter().enumerate() {
             let e = started(&l, tx, "run-1");
             l.reserve_attempt(e, "run-1", &format!("0xw{i}"), 1, U256::from(10u64),
-                              U256::from(5u64), &day, 1_800_000_000, cap, 5, 5)
+                              U256::from(5u64), &day, 1_800_000_000, cap, 5, 5, 8453, None)
                 .unwrap();
             match i {
                 0 => {
@@ -767,7 +813,7 @@ mod tests {
                 _ => l.release_attempt(e, "0xw2"),
             }
         }
-        assert_eq!(l.spent_on(&day).unwrap(), U256::from(30u64));
+        assert_eq!(l.spent_on(&day, 8453).unwrap(), U256::from(30u64));
         // A released attempt cannot later be settled back into counting.
         let events = l.recent_events(10).unwrap();
         assert_eq!(events.len(), 3);
@@ -780,23 +826,23 @@ mod tests {
         let cap = U256::from(1_000_000u64);
         let e1 = started(&l, "0x1", "run-1");
         l.reserve_attempt(e1, "run-1", "0xw1", 2, U256::ZERO, U256::from(1u64),
-                          &day, 1_800_000_000, cap, 2, 3)
+                          &day, 1_800_000_000, cap, 2, 3, 8453, None)
             .unwrap();
         // Per-wallet cap (2) reached for w1.
         let e2 = started(&l, "0x2", "run-1");
         assert!(l
             .reserve_attempt(e2, "run-1", "0xw1", 1, U256::ZERO, U256::from(1u64),
-                             &day, 1_800_000_000, cap, 2, 3)
+                             &day, 1_800_000_000, cap, 2, 3, 8453, None)
             .unwrap_err()
             .contains("per-wallet"));
         // w2 may take the last slot of the total cap (3).
         l.reserve_attempt(e2, "run-1", "0xw2", 1, U256::ZERO, U256::from(1u64),
-                          &day, 1_800_000_000, cap, 2, 3)
+                          &day, 1_800_000_000, cap, 2, 3, 8453, None)
             .unwrap();
         let e3 = started(&l, "0x3", "run-1");
         assert!(l
             .reserve_attempt(e3, "run-1", "0xw3", 1, U256::ZERO, U256::from(1u64),
-                             &day, 1_800_000_000, cap, 2, 3)
+                             &day, 1_800_000_000, cap, 2, 3, 8453, None)
             .unwrap_err()
             .contains("total NFT limit"));
         drop(l);
@@ -819,13 +865,46 @@ mod tests {
                 let tx = format!("0x{i}");
                 let e = started(&l, &tx, "run-1");
                 l.reserve_attempt(e, "run-1", &format!("0xw{i}"), 1, U256::from(60u64),
-                                  U256::ZERO, &day, 1_800_000_000, cap, 100, 100)
+                                  U256::ZERO, &day, 1_800_000_000, cap, 100, 100, 8453, None)
                     .is_ok()
             }));
         }
         let ok = handles.into_iter().map(|h| h.join().unwrap()).filter(|b| *b).count();
         assert_eq!(ok, 1, "only one 60-of-100 reservation may pass");
-        assert_eq!(l.spent_on(&day).unwrap(), U256::from(60u64));
+        assert_eq!(l.spent_on(&day, 8453).unwrap(), U256::from(60u64));
+    }
+
+    /// Phase 5: daily caps are per chain; per-event cap is atomic.
+    #[test]
+    fn daily_cap_is_per_chain_and_event_cap_enforced() {
+        let (l, _) = ledger("perchain");
+        let day = day_key(1_800_000_000);
+        let cap = U256::from(100u64);
+        // Base (8453) event spends 60 of its 100 cap.
+        let e1 = started(&l, "0x1", "run-1");
+        l.reserve_attempt(e1, "run-1", "0xw1", 1, U256::from(40u64), U256::from(20u64),
+                          &day, 1_800_000_000, cap, 5, 5, 8453, None)
+            .unwrap();
+        // An Ethereum event has its own fresh 100 cap the same day.
+        let mut eth = event("0x2", "run-2");
+        eth.chain_id = 1;
+        eth.chain = "ethereum";
+        let e2 = match l.begin_event(&eth).unwrap() {
+            BeginEvent::Started(id) => id,
+            BeginEvent::Duplicate => panic!("new"),
+        };
+        l.reserve_attempt(e2, "run-2", "0xw1", 1, U256::from(40u64), U256::from(20u64),
+                          &day, 1_800_000_000, cap, 5, 5, 1, None)
+            .unwrap();
+        assert_eq!(l.spent_on(&day, 8453).unwrap(), U256::from(60u64));
+        assert_eq!(l.spent_on(&day, 1).unwrap(), U256::from(60u64));
+        // Per-event cap 70: second wallet on e1 would take it to 120.
+        let err = l
+            .reserve_attempt(e1, "run-1", "0xw2", 1, U256::from(40u64), U256::from(20u64),
+                             &day, 1_800_000_000, U256::from(1_000u64), 5, 5, 8453,
+                             Some(U256::from(70u64)))
+            .unwrap_err();
+        assert!(err.contains("per-event spending cap"), "{err}");
     }
 
     #[test]
@@ -852,7 +931,7 @@ mod tests {
         };
         l.record_dry_attempt(id, "0xw1", 1, "dry_run_ok", Some(50_000), None, 1_800_000_000);
         l.finish_event(id, "completed", 1_800_000_001);
-        assert_eq!(l.spent_on(&day_key(1_800_000_000)).unwrap(), U256::ZERO);
+        assert_eq!(l.spent_on(&day_key(1_800_000_000), 8453).unwrap(), U256::ZERO);
         assert_eq!(l.run_nfts("run-1", None).unwrap(), 0);
         let events = l.recent_events(5).unwrap();
         assert_eq!(events[0].results[0].status, "dry_run_ok");

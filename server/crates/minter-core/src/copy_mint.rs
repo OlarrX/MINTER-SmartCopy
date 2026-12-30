@@ -10,9 +10,41 @@ use crate::strategy::{
     self, IntentProvenance, OpenCondition, RpcTransport, SimulationPolicy, TxIntent, TxStrategy,
 };
 
+/// Per-watched-wallet metadata (Phase 5): a human label and an on/off
+/// switch. Addresses without a meta entry are enabled with no label, so
+/// old config files keep working unchanged.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WatchMeta {
+    pub address: Address,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for WatchMeta {
+    fn default() -> Self {
+        Self {
+            address: Address::ZERO,
+            label: String::new(),
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
+    /// Profile identity (Phase 5 multi-network): stable id + display name.
+    /// Empty id = legacy single profile; the server assigns one on save.
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub name: String,
     pub chain: String,
     pub watch: Vec<Address>,
     pub wallets: Vec<Address>,
@@ -46,6 +78,27 @@ pub struct Config {
     /// chain's HTTPS RPC URLs.
     #[serde(default)]
     pub ws_url: String,
+    /// Phase 5 Smart Copy Rules. All money fields are native-token
+    /// decimals; empty = rule off (except where live mode requires it).
+    #[serde(default)]
+    pub watch_meta: Vec<WatchMeta>,
+    /// Max mint price per NFT (value / quantity).
+    #[serde(default)]
+    pub max_price_per_nft: String,
+    /// Max total gas fee per wallet transaction (worst case).
+    #[serde(default)]
+    pub max_gas_fee: String,
+    /// Max total spend for one copied event across all wallets,
+    /// mint value + worst-case gas, enforced atomically in the ledger.
+    #[serde(default)]
+    pub max_event_spend: String,
+    /// Max participating wallets per event (0 = no extra limit).
+    #[serde(default)]
+    pub max_wallets_per_event: u32,
+    /// Manual Approval mode: detected mints wait for the operator to
+    /// approve in the dashboard (with expiry) instead of auto-executing.
+    #[serde(default)]
+    pub manual_approval: bool,
 }
 
 fn default_detection() -> String {
@@ -67,6 +120,8 @@ pub fn pending_supported(chain_id: u64) -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            profile_id: String::new(),
+            name: String::new(),
             chain: "ethereum".into(),
             watch: vec![],
             wallets: vec![],
@@ -81,6 +136,12 @@ impl Default for Config {
             detection: default_detection(),
             confirmation_depth: default_confirmation_depth(),
             ws_url: String::new(),
+            watch_meta: vec![],
+            max_price_per_nft: String::new(),
+            max_gas_fee: String::new(),
+            max_event_spend: String::new(),
+            max_wallets_per_event: 0,
+            manual_approval: false,
         }
     }
 }
@@ -157,7 +218,48 @@ impl Config {
         if self.ws_url.len() > 512 {
             bail!("WebSocket URL is too long");
         }
+        self.name = self.name.trim().chars().take(64).collect();
+        self.profile_id = self.profile_id.trim().chars().take(64).collect();
+        if self.watch_meta.len() > 128 {
+            bail!("Too many watched-wallet entries");
+        }
+        for meta in &mut self.watch_meta {
+            meta.label = meta.label.trim().chars().take(64).collect();
+            if meta.address == Address::ZERO || !self.watch.contains(&meta.address) {
+                bail!("Watched-wallet label/enable entries must match watched addresses");
+            }
+        }
+        self.watch_meta.sort_by_key(|m| m.address);
+        self.watch_meta.dedup_by_key(|m| m.address);
+        for (field, label) in [
+            (&mut self.max_price_per_nft, "Max price per NFT"),
+            (&mut self.max_gas_fee, "Max gas fee"),
+            (&mut self.max_event_spend, "Max event spend"),
+        ] {
+            *field = field.trim().to_string();
+            if field.len() > 80 {
+                bail!("Invalid {label}");
+            }
+            if !field.is_empty() && crate::amount::eth_to_wei(field)?.is_zero() {
+                bail!("{label} must be greater than zero (or empty for no limit)");
+            }
+        }
+        if self.max_wallets_per_event > 128 {
+            bail!("Max wallets per event must be between 0 (no limit) and 128");
+        }
         Ok(())
+    }
+
+    /// Is this watched wallet currently enabled? No meta entry = enabled.
+    pub fn watch_enabled(&self, address: &Address) -> bool {
+        self.watch_meta
+            .iter()
+            .find(|m| &m.address == address)
+            .is_none_or(|m| m.enabled)
+    }
+
+    pub fn enabled_watch_count(&self) -> usize {
+        self.watch.iter().filter(|a| self.watch_enabled(a)).count()
     }
 }
 
@@ -183,6 +285,7 @@ impl Candidate {
         let source: Address = field(tx, "from")?.parse().ok()?;
         let contract: Address = field(tx, "to")?.parse().ok()?;
         if !cfg.watch.contains(&source)
+            || !cfg.watch_enabled(&source)
             || cfg.wallets.contains(&source)
             || contract == Address::ZERO
             || cfg.deny.contains(&contract)
@@ -222,6 +325,12 @@ impl Candidate {
         };
         if quantity == 0 || quantity > cfg.per_wallet_cap {
             return None;
+        }
+        if !cfg.max_price_per_nft.is_empty() {
+            let cap = crate::amount::eth_to_wei(&cfg.max_price_per_nft).ok()?;
+            if value > cap.checked_mul(U256::from(quantity))? {
+                return None;
+            }
         }
         Some(Self {
             hash: field(tx, "hash")?.parse().ok()?,
@@ -306,6 +415,12 @@ pub async fn execute(
     } else {
         let mut caps = session.settings.strategy_execution.base_caps()?;
         caps.max_attempts_per_wallet = 1;
+        if !cfg.max_gas_fee.is_empty() {
+            // Smart Copy Rule: never let one wallet's worst-case gas fee
+            // exceed the operator's cap, whatever global settings say.
+            let rule = crate::amount::eth_to_wei(&cfg.max_gas_fee)?;
+            caps.max_fee_wei_per_tx = caps.max_fee_wei_per_tx.min(rule);
+        }
         strategy::run_strategy_rpc_with_budget(
             rpc,
             &signers,
@@ -350,6 +465,45 @@ mod tests {
         assert_eq!(cfg.detection, "newheads");
         cfg.detection = "magic".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn disabled_watch_and_price_per_nft_rules() {
+        use serde_json::json;
+        let watch: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
+        let target: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
+        let tx = json!({
+            "hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "0x2386f26fc10000", // 0.01 ETH
+            "input": format!("0xa0712d68{:064x}", 2)
+        });
+        let mut cfg = Config {
+            watch: vec![watch],
+            allow: vec![target],
+            max_value: "1".into(),
+            per_wallet_cap: 5,
+            total_cap: 5,
+            ..Config::default()
+        };
+        assert!(Candidate::from_transaction(&tx, &cfg).is_some());
+        // 0.01 for 2 NFTs = 0.005 each; cap 0.004 rejects, 0.005 allows.
+        cfg.max_price_per_nft = "0.004".into();
+        assert!(Candidate::from_transaction(&tx, &cfg).is_none());
+        cfg.max_price_per_nft = "0.005".into();
+        assert!(Candidate::from_transaction(&tx, &cfg).is_some());
+        // Disabled watched wallet never produces a candidate.
+        cfg.watch_meta = vec![WatchMeta {
+            address: watch,
+            label: "whale".into(),
+            enabled: false,
+        }];
+        assert!(Candidate::from_transaction(&tx, &cfg).is_none());
+        assert_eq!(cfg.enabled_watch_count(), 0);
+        cfg.watch_meta[0].enabled = true;
+        assert!(Candidate::from_transaction(&tx, &cfg).is_some());
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

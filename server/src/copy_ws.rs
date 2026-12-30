@@ -35,12 +35,14 @@ pub enum WsEvent {
 
 pub struct WsHandle {
     pub rx: mpsc::Receiver<WsEvent>,
-    task: tokio::task::JoinHandle<()>,
+    aborts: Vec<tokio::task::AbortHandle>,
 }
 
 impl Drop for WsHandle {
     fn drop(&mut self) {
-        self.task.abort();
+        for abort in &self.aborts {
+            abort.abort();
+        }
     }
 }
 
@@ -99,10 +101,50 @@ fn parse_chain_id_response(text: &str) -> Option<u64> {
 }
 
 pub fn spawn_ws(urls: Vec<String>, expected_chain_id: u64, pending: bool) -> WsHandle {
-    let (tx, rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
+    let (tx, mut tagged_rx) = mpsc::channel(256);
+    let feed = spawn_ws_into(urls, expected_chain_id, pending, 0, tx);
+    let (out_tx, rx) = mpsc::channel(256);
+    let forward = tokio::spawn(async move {
+        while let Some((_, event)) = tagged_rx.recv().await {
+            if out_tx.send(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    WsHandle {
+        rx,
+        aborts: vec![feed.abort_handle(), forward.abort_handle()],
+    }
+}
+
+/// Spawn a feed that reports into a shared channel (Phase 5: one channel
+/// for all network profiles, tagged by profile index). The returned
+/// handle's own receiver is unused; dropping it stops the feed.
+pub fn spawn_ws_tagged(
+    urls: Vec<String>,
+    expected_chain_id: u64,
+    pending: bool,
+    tag: usize,
+    shared: mpsc::Sender<(usize, WsEvent)>,
+) -> WsHandle {
+    let feed = spawn_ws_into(urls, expected_chain_id, pending, tag, shared);
+    let (_tx, rx) = mpsc::channel(1);
+    WsHandle {
+        rx,
+        aborts: vec![feed.abort_handle()],
+    }
+}
+
+fn spawn_ws_into(
+    urls: Vec<String>,
+    expected_chain_id: u64,
+    pending: bool,
+    tag: usize,
+    tx: mpsc::Sender<(usize, WsEvent)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         if urls.is_empty() {
-            let _ = tx.send(WsEvent::Disconnected).await;
+            let _ = tx.send((tag, WsEvent::Disconnected)).await;
             return;
         }
         let mut backoff = Duration::from_secs(1);
@@ -113,27 +155,27 @@ pub fn spawn_ws(urls: Vec<String>, expected_chain_id: u64, pending: bool) -> WsH
             }
             let url = &urls[idx % urls.len()];
             idx += 1;
-            match run_once(url, expected_chain_id, pending, &tx).await {
+            match run_once(url, expected_chain_id, pending, tag, &tx).await {
                 Ok(()) => backoff = Duration::from_secs(1),
                 Err(e) => {
                     eprintln!("[copy-mint-ws] {e}; reconnecting in {backoff:?}");
                 }
             }
-            if tx.send(WsEvent::Disconnected).await.is_err() {
+            if tx.send((tag, WsEvent::Disconnected)).await.is_err() {
                 return;
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-    });
-    WsHandle { rx, task }
+    })
 }
 
 async fn run_once(
     url: &str,
     expected_chain_id: u64,
     pending: bool,
-    tx: &mpsc::Sender<WsEvent>,
+    tag: usize,
+    tx: &mpsc::Sender<(usize, WsEvent)>,
 ) -> Result<(), String> {
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(10),
@@ -182,7 +224,7 @@ async fn run_once(
     ))
     .await
     .map_err(|e| e.to_string())?;
-    tx.send(WsEvent::Connected)
+    tx.send((tag, WsEvent::Connected))
         .await
         .map_err(|_| "monitor gone".to_string())?;
 
@@ -202,7 +244,7 @@ async fn run_once(
                             // executing; dropping a wakeup is safe because
                             // the polling fallback covers missed blocks and
                             // pending hashes are deduped downstream.
-                            let _ = tx.try_send(event);
+                            let _ = tx.try_send((tag, event));
                         }
                     }
                     Message::Ping(data) => {

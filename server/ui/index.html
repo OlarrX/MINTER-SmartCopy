@@ -783,11 +783,36 @@
             <!-- RAW MINT -->
             <div id="page-copy-mint" class="page hidden">
               <p class="muted page-lead" data-i18n="copy.hint"></p>
+              <div class="row actions">
+                <label><span data-i18n="copy.profile"></span>
+                  <select id="copy-profile"></select>
+                </label>
+                <button id="copy-add-profile" type="button" data-i18n="copy.addProfile"></button>
+                <button id="copy-remove-profile" type="button" data-i18n="copy.removeProfile"></button>
+              </div>
+              <div id="copy-approval" class="hidden">
+                <p id="copy-approval-text" role="alert"></p>
+                <div class="row actions">
+                  <button id="copy-approve" type="button" data-i18n="copy.approve"></button>
+                  <button id="copy-reject" type="button" data-i18n="copy.reject"></button>
+                </div>
+              </div>
               <form id="copy-form" class="raw-card">
                 <fieldset id="copy-fields">
                   <div class="raw-grid">
+                    <label><span data-i18n="copy.name"></span>
+                      <input id="copy-name" type="text" maxlength="64" />
+                    </label>
                     <label><span data-i18n="raw.chain">Network</span>
                       <select id="copy-chain"></select>
+                    </label>
+                    <label><span data-i18n="copy.mode"></span>
+                      <select id="copy-mode">
+                        <option value="dry" data-i18n="copy.modeDry"></option>
+                        <option value="manual" data-i18n="copy.modeManual"></option>
+                        <option value="automatic" data-i18n="copy.modeAutomatic"></option>
+                        <option value="fast" data-i18n="copy.modeFast"></option>
+                      </select>
                     </label>
                     <label><span data-i18n="copy.price"></span>
                       <input id="copy-price" value="0" type="text" inputmode="decimal" required />
@@ -829,7 +854,18 @@
                     <label><span data-i18n="copy.wsUrl"></span>
                       <input id="copy-ws-url" type="text" spellcheck="false" placeholder="wss://…" />
                     </label>
-                    <label><input id="copy-dry" type="checkbox" checked /> <span data-i18n="copy.dry"></span></label>
+                    <label><span data-i18n="copy.maxPriceNft"></span>
+                      <input id="copy-max-price-nft" type="text" inputmode="decimal" placeholder="0.05" />
+                    </label>
+                    <label><span data-i18n="copy.maxGasFee"></span>
+                      <input id="copy-max-gas-fee" type="text" inputmode="decimal" placeholder="0.01" />
+                    </label>
+                    <label><span data-i18n="copy.maxEventSpend"></span>
+                      <input id="copy-max-event-spend" type="text" inputmode="decimal" placeholder="0.25" />
+                    </label>
+                    <label><span data-i18n="copy.maxWalletsEvent"></span>
+                      <input id="copy-max-wallets-event" type="number" min="0" max="128" />
+                    </label>
                   </div>
                 </fieldset>
                 <div class="row actions">
