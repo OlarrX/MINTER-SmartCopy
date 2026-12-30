@@ -274,7 +274,7 @@ pub async fn run_flashbots_with_receipt_deadline<T: BundleTransport>(
         bail!("flashbots strategy is Ethereum-mainnet only; transport chain is {chain_id}");
     }
 
-    let mut budget = super::budget::BudgetGuard::new(caps.clone())?;
+    let budget = super::budget::BudgetGuard::new(caps.clone())?;
     let ledger = RunLedger::new(run_id);
     let nonces = NonceCoordinator::new();
 

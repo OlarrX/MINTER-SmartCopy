@@ -13,6 +13,7 @@ categories = ["cryptography::cryptocurrencies"]
 alloy = { version = "1", features = ["signer-local", "providers", "rpc-client", "rpc-types", "network", "sol-types"] }
 alloy-primitives = "1"
 tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
 # `default-features = false` drops reqwest's default-tls, which pulled native-tls
 # and linked the binary against OpenSSL alongside the rustls we actually use.
 # `charset` is kept because it is a default we do rely on when decoding bodies;

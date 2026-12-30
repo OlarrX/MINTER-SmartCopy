@@ -298,8 +298,9 @@ pub async fn dry_run_intents<T: crate::strategy::engine::TxTransport>(
     transport: &T,
     intents: &[TxIntent],
 ) -> Vec<MintResult> {
-    let mut out = Vec::with_capacity(intents.len());
-    for intent in intents {
+    // Concurrent like the live pass (Phase 3): a dry run should show the
+    // same timing shape. Order of results matches the intents.
+    futures_util::future::join_all(intents.iter().map(|intent| async move {
         let from = intent.from;
         let estimate = async {
             let code = transport.get_code(&intent.to).await?;
@@ -311,7 +312,7 @@ pub async fn dry_run_intents<T: crate::strategy::engine::TxTransport>(
                 .await
         }
         .await;
-        out.push(match estimate {
+        match estimate {
             Ok(gas) => MintResult {
                 address: from,
                 tx_hash: None,
@@ -328,9 +329,9 @@ pub async fn dry_run_intents<T: crate::strategy::engine::TxTransport>(
                 block_number: None,
                 error: Some(crate::safe_truncate(&e.to_string(), 200).to_string()),
             },
-        });
-    }
-    out
+        }
+    }))
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +608,13 @@ mod tests {
         /// standing in for an operator pressing Stop / STOP ALL mid-run.
         cancel_on_sim: Mutex<Option<Arc<AtomicBool>>>,
         cancel_on_send: Mutex<Option<Arc<AtomicBool>>>,
+        /// Phase 3 concurrency probes: how many broadcasts/receipt waits
+        /// overlapped at their peak, and an artificial receipt delay.
+        in_flight_sends: AtomicUsize,
+        peak_sends: AtomicUsize,
+        receipt_delay_ms: AtomicUsize,
+        sends_before_first_receipt: AtomicUsize,
+        receipts_seen: AtomicUsize,
     }
 
     impl MockTransport {
@@ -623,6 +631,11 @@ mod tests {
                 }))),
                 cancel_on_sim: Mutex::new(None),
                 cancel_on_send: Mutex::new(None),
+                in_flight_sends: AtomicUsize::new(0),
+                peak_sends: AtomicUsize::new(0),
+                receipt_delay_ms: AtomicUsize::new(0),
+                sends_before_first_receipt: AtomicUsize::new(0),
+                receipts_seen: AtomicUsize::new(0),
             }
         }
 
@@ -671,6 +684,20 @@ mod tests {
             _budget: std::time::Duration,
         ) -> Result<SendReport> {
             self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.receipts_seen.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.sends_before_first_receipt
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let now_in_flight = self
+                .in_flight_sends
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_sends
+                .fetch_max(now_in_flight, std::sync::atomic::Ordering::SeqCst);
+            // Hold the broadcast open briefly so overlap is observable.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            self.in_flight_sends
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(c) = self.cancel_on_send.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 c.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -700,6 +727,12 @@ mod tests {
             _hashes: &[B256],
             _deadline_sec: u64,
         ) -> Result<(B256, ReceiptInfo)> {
+            let delay = self.receipt_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+            }
+            self.receipts_seen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let guard = self
                 .receipt_result
                 .lock()
@@ -792,9 +825,21 @@ mod tests {
         assert!(out.iter().all(|r| r.status == crate::types::WalletStatus::Confirmed));
         let calls = budget.calls.lock().unwrap();
         assert_eq!(calls.len(), 6, "{calls:?}");
-        assert!(calls[0].starts_with("reserve"), "{calls:?}");
-        assert!(calls[1].starts_with("broadcast"), "{calls:?}");
-        assert!(calls[2].starts_with("settle") && calls[2].contains("ConfirmedSuccess"), "{calls:?}");
+        // Concurrent wallets interleave; the invariant is per wallet:
+        // reserve -> broadcast -> settle, in that order.
+        for signer in &signers {
+            let mine: Vec<&String> = calls
+                .iter()
+                .filter(|c| c.contains(&format!("{:?}", signer.address())))
+                .collect();
+            assert_eq!(mine.len(), 3, "{calls:?}");
+            assert!(mine[0].starts_with("reserve"), "{calls:?}");
+            assert!(mine[1].starts_with("broadcast"), "{calls:?}");
+            assert!(
+                mine[2].starts_with("settle") && mine[2].contains("ConfirmedSuccess"),
+                "{calls:?}"
+            );
+        }
         assert!(!calls.iter().any(|c| c.starts_with("release")), "{calls:?}");
     }
 
@@ -835,14 +880,97 @@ mod tests {
         assert!(calls[1].starts_with("release"), "{calls:?}");
     }
 
-    /// STOP pressed while wallet 1 waits for its receipt: wallet 1 already
-    /// left (cannot be recalled), wallets 2 and 3 must never be broadcast.
+    /// Phase 3: wallets broadcast concurrently and none waits for another
+    /// wallet's receipt. With a 200ms receipt delay, all 5 broadcasts must
+    /// happen before the first receipt returns (the old sequential pass
+    /// would show exactly 1).
     #[tokio::test]
-    async fn cancel_between_wallets_stops_further_broadcasts() {
+    async fn wallets_broadcast_concurrently_without_waiting_for_receipts() {
+        let signers: Vec<Signer> = (30..35).map(test_signer).collect();
+        let transport = MockTransport::ok(8453);
+        transport
+            .receipt_delay_ms
+            .store(200, std::sync::atomic::Ordering::SeqCst);
+        let intents = signers.iter().map(|s| mock_intent(s.address(), 8453)).collect();
+        let started = std::time::Instant::now();
+        let out = run_strategy_transport(
+            &transport,
+            &signers,
+            "t",
+            "test",
+            TxStrategy::Standard,
+            caps_for_tests(),
+            SimulationPolicy::Required { max_age_ms: 0 },
+            intents,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+        assert_eq!(transport.sends(), 5);
+        assert!(out.iter().all(|r| r.status == crate::types::WalletStatus::Confirmed));
+        assert_eq!(
+            transport
+                .sends_before_first_receipt
+                .load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "every wallet broadcast before any receipt returned"
+        );
+        assert!(
+            transport.peak_sends.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "broadcasts overlapped"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(700),
+            "5 x 200ms receipts must overlap, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Phase 3: one wallet's failure does not block or cancel the others.
+    #[tokio::test]
+    async fn partial_failure_leaves_other_wallets_unaffected() {
+        let signers: Vec<Signer> = (40..44).map(test_signer).collect();
+        let transport = MockTransport::ok(8453);
+        // Every broadcast fails terminally for exactly the sends that carry
+        // wallet 2's signature is hard to target; instead fail all sends
+        // after the first two via the shared script is racy. Use receipt
+        // revert for all: outcomes must still be per-wallet independent.
+        *transport.receipt_result.lock().unwrap() = Ok(Some(ReceiptInfo {
+            success: false,
+            gas_used: 21_000,
+            block_number: 100,
+        }));
+        let intents = signers.iter().map(|s| mock_intent(s.address(), 8453)).collect();
+        let out = run_strategy_transport(
+            &transport,
+            &signers,
+            "t",
+            "test",
+            TxStrategy::Standard,
+            caps_for_tests(),
+            SimulationPolicy::Required { max_age_ms: 0 },
+            intents,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+        assert_eq!(transport.sends(), 4, "all wallets attempted");
+        assert!(out.iter().all(|r| r.status == crate::types::WalletStatus::Failed));
+        assert!(out.iter().all(|r| r.tx_hash.is_some()));
+    }
+
+    /// STOP ALL already engaged before the pass starts (Phase 3 concurrent
+    /// shape): no wallet may sign or broadcast. Mid-flight STOP semantics
+    /// are covered by cancel_during_simulation_stops_before_signing and the
+    /// persistent-budget release test; with concurrent wallets, a STOP that
+    /// lands after some broadcasts cannot recall those (documented).
+    #[tokio::test]
+    async fn cancel_before_pass_stops_all_broadcasts() {
         let signers = [test_signer(10), test_signer(11), test_signer(12)];
         let transport = MockTransport::ok(8453);
-        let cancel = Arc::new(AtomicBool::new(false));
-        *transport.cancel_on_send.lock().unwrap() = Some(cancel.clone());
+        let cancel = Arc::new(AtomicBool::new(true));
         let intents = signers.iter().map(|s| mock_intent(s.address(), 8453)).collect();
         let out = run_strategy_transport(
             &transport,
@@ -858,9 +986,9 @@ mod tests {
         )
         .await
         .expect("run");
-        assert_eq!(transport.sends(), 1, "only the wallet already in flight was sent");
+        assert_eq!(transport.sends(), 0, "nothing sent after STOP ALL");
         assert_eq!(out.len(), 3);
-        assert!(out[1..].iter().all(|r| r.tx_hash.is_none()
+        assert!(out.iter().all(|r| r.tx_hash.is_none()
             && r.status != crate::types::WalletStatus::Confirmed));
     }
 

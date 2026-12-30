@@ -8,6 +8,7 @@
 //! nothing has left the process.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use alloy_primitives::{Address, U256};
 use anyhow::Result;
@@ -61,9 +62,17 @@ pub fn fee_upper_bound(gas_limit: u64, max_fee_per_gas: U256) -> Option<U256> {
     U256::from(gas_limit).checked_mul(max_fee_per_gas)
 }
 
+/// Interior-mutable (Phase 3): concurrent wallet tasks reserve against the
+/// same guard, so the check-and-reserve must be one atomic step — two
+/// wallets racing for the last headroom cannot both pass.
 #[derive(Debug)]
 pub struct BudgetGuard {
     caps: TxSafetyCaps,
+    inner: Mutex<BudgetInner>,
+}
+
+#[derive(Debug, Default)]
+struct BudgetInner {
     reserved_total_value: U256,
     reserved_total_fee: U256,
     attempts: HashMap<Address, u32>,
@@ -75,10 +84,7 @@ impl BudgetGuard {
         caps.validate()?;
         Ok(Self {
             caps,
-            reserved_total_value: U256::ZERO,
-            reserved_total_fee: U256::ZERO,
-            attempts: HashMap::new(),
-            total_txs: 0,
+            inner: Mutex::new(BudgetInner::default()),
         })
     }
 
@@ -86,26 +92,30 @@ impl BudgetGuard {
         &self.caps
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, BudgetInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn reserved_total_value(&self) -> U256 {
-        self.reserved_total_value
+        self.lock().reserved_total_value
     }
 
     pub fn reserved_total_fee(&self) -> U256 {
-        self.reserved_total_fee
+        self.lock().reserved_total_fee
     }
 
     pub fn attempts_for(&self, wallet: &Address) -> u32 {
-        self.attempts.get(wallet).copied().unwrap_or(0)
+        self.lock().attempts.get(wallet).copied().unwrap_or(0)
     }
 
     pub fn total_txs(&self) -> u32 {
-        self.total_txs
+        self.lock().total_txs
     }
 
     /// Full pre-sign assertion list from prompt §18. On success the attempt is
     /// counted and its value/fee headroom reserved; on failure nothing changes.
     pub fn check_and_reserve(
-        &mut self,
+        &self,
         wallet: &Address,
         value: U256,
         gas_limit: u64,
@@ -136,42 +146,41 @@ impl BudgetGuard {
             return Err(BudgetReject::FeeCapPerTx);
         }
 
-        // Attempt / tx counters (monotonic).
-        let wallet_attempts = self.attempts_for(wallet);
+        // Attempt / tx counters + run-wide reservation, atomically under
+        // the lock: concurrent wallets cannot both pass the same headroom.
+        let mut inner = self.lock();
+        let wallet_attempts = inner.attempts.get(wallet).copied().unwrap_or(0);
         if wallet_attempts >= self.caps.max_attempts_per_wallet {
             return Err(BudgetReject::AttemptsExhausted);
         }
-        if self.total_txs >= self.caps.max_total_txs {
+        if inner.total_txs >= self.caps.max_total_txs {
             return Err(BudgetReject::TotalTxsExhausted);
         }
-
-        // Run-wide reservation: checked arithmetic, overflow rejects.
-        let new_value = self
+        let new_value = inner
             .reserved_total_value
             .checked_add(value)
             .ok_or(BudgetReject::ArithmeticOverflow)?;
         if new_value > self.caps.max_total_value_wei {
             return Err(BudgetReject::TotalValueBudget);
         }
-        let new_fee = self
+        let new_fee = inner
             .reserved_total_fee
             .checked_add(fee_upper)
             .ok_or(BudgetReject::ArithmeticOverflow)?;
         if new_fee > self.caps.max_total_fee_wei {
             return Err(BudgetReject::TotalFeeBudget);
         }
-
-        self.reserved_total_value = new_value;
-        self.reserved_total_fee = new_fee;
-        self.attempts.insert(*wallet, wallet_attempts + 1);
-        self.total_txs += 1;
+        inner.reserved_total_value = new_value;
+        inner.reserved_total_fee = new_fee;
+        inner.attempts.insert(*wallet, wallet_attempts + 1);
+        inner.total_txs += 1;
         Ok(())
     }
 
     /// Undo a reservation when the attempt was rejected before anything left
     /// the process (sign failure, preflight refusal after reservation).
     pub fn release(
-        &mut self,
+        &self,
         wallet: &Address,
         value: U256,
         gas_limit: u64,
@@ -180,12 +189,13 @@ impl BudgetGuard {
         let Some(fee_upper) = fee_upper_bound(gas_limit, max_fee_per_gas) else {
             return;
         };
-        self.reserved_total_value = self.reserved_total_value.saturating_sub(value);
-        self.reserved_total_fee = self.reserved_total_fee.saturating_sub(fee_upper);
-        if let Some(a) = self.attempts.get_mut(wallet) {
+        let mut inner = self.lock();
+        inner.reserved_total_value = inner.reserved_total_value.saturating_sub(value);
+        inner.reserved_total_fee = inner.reserved_total_fee.saturating_sub(fee_upper);
+        if let Some(a) = inner.attempts.get_mut(wallet) {
             *a = a.saturating_sub(1);
         }
-        self.total_txs = self.total_txs.saturating_sub(1);
+        inner.total_txs = inner.total_txs.saturating_sub(1);
     }
 }
 
@@ -202,9 +212,38 @@ mod tests {
         U256::from(gwei) * U256::from(1_000_000_000u64)
     }
 
+    /// Phase 3: concurrent wallets racing for the same headroom — the
+    /// atomic check-and-reserve lets exactly the fitting number through.
+    #[test]
+    fn concurrent_reservations_cannot_exceed_total_cap() {
+        let g = std::sync::Arc::new(BudgetGuard::new(caps()).unwrap());
+        // max_total_value = 1 ETH; each reservation is 0.4 ETH value.
+        let mut handles = vec![];
+        for i in 0..8u8 {
+            let g = g.clone();
+            handles.push(std::thread::spawn(move || {
+                let w = Address::from([i + 1; 20]);
+                g.check_and_reserve(
+                    &w,
+                    U256::from(400_000_000_000_000_000u64),
+                    100_000,
+                    fee(20),
+                    fee(2),
+                )
+                .is_ok()
+            }));
+        }
+        let ok = handles.into_iter().map(|h| h.join().unwrap()).filter(|b| *b).count();
+        assert_eq!(ok, 2, "0.4 + 0.4 fits in 1.0; a third must not");
+        assert_eq!(
+            g.reserved_total_value(),
+            U256::from(800_000_000_000_000_000u64)
+        );
+    }
+
     #[test]
     fn happy_reservation_within_all_caps() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         let w = Address::ZERO;
         assert!(
             g.check_and_reserve(&w, U256::from(1), 100_000, fee(20), fee(2))
@@ -216,7 +255,7 @@ mod tests {
 
     #[test]
     fn per_tx_value_cap_rejects() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         // max_value_eth = 0.5
         let too_much = U256::from(600_000_000_000_000_000u64);
         assert_eq!(
@@ -230,7 +269,7 @@ mod tests {
 
     #[test]
     fn gas_limit_cap_rejects() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         assert_eq!(
             g.check_and_reserve(&Address::ZERO, U256::from(1), 400_000, fee(20), fee(2)),
             Err(BudgetReject::GasLimitCap)
@@ -243,7 +282,7 @@ mod tests {
 
     #[test]
     fn fee_caps_reject() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         assert_eq!(
             g.check_and_reserve(&Address::ZERO, U256::from(1), 100_000, fee(33), fee(2)),
             Err(BudgetReject::FeeCapPerTx)
@@ -260,7 +299,7 @@ mod tests {
 
     #[test]
     fn fee_upper_bound_per_tx_rejects() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         // 300_000 gas * 32 gwei = 0.0096 ETH fee — fine.
         assert!(
             g.check_and_reserve(&Address::ZERO, U256::from(1), 300_000, fee(32), fee(4))
@@ -283,7 +322,7 @@ mod tests {
 
     #[test]
     fn attempts_and_total_txs_exhaust() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         let a = Address::from([1u8; 20]);
         let b = Address::from([2u8; 20]);
         for _ in 0..3 {
@@ -306,7 +345,7 @@ mod tests {
     #[test]
     fn run_wide_budgets_accumulate() {
         // max_total_value = 1 ETH, max per tx 0.5 → third reservation must fail.
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         let half = U256::from(500_000_000_000_000_000u64);
         let a = Address::from([1u8; 20]);
         let b = Address::from([2u8; 20]);
@@ -327,7 +366,7 @@ mod tests {
 
     #[test]
     fn release_restores_headroom_for_pre_sign_rejections() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         let a = Address::from([1u8; 20]);
         assert!(
             g.check_and_reserve(&a, U256::from(100), 21_000, fee(20), fee(2))
@@ -341,7 +380,7 @@ mod tests {
 
     #[test]
     fn overflow_rejects_instead_of_panicking() {
-        let mut g = BudgetGuard::new(caps()).unwrap();
+        let g = BudgetGuard::new(caps()).unwrap();
         // U256::MAX value fails the per-tx cap long before totals; force the
         // overflow path through fee math instead: gas * max_fee overflows U256.
         let huge_fee = U256::MAX;
@@ -356,7 +395,7 @@ mod tests {
     #[test]
     fn reserved_totals_never_exceed_caps_under_stress() {
         let caps = caps();
-        let mut g = BudgetGuard::new(caps.clone()).unwrap();
+        let g = BudgetGuard::new(caps.clone()).unwrap();
         // xorshift, deterministic
         let mut state: u64 = 0x9E3779B97F4A7C15;
         let mut next = move || {

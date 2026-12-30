@@ -48,6 +48,10 @@ const CLOCK_JUMP_TOLERANCE_MS: u64 = 5_000;
 const FALLBACK_PRIORITY_GWEI: u64 = 2;
 /// Cancel-check slice for monotonic waits: Stop stays responsive.
 const WAIT_SLICE: Duration = Duration::from_millis(200);
+/// Phase 3: max wallets preparing/signing/broadcasting at once (same bound
+/// Scatter uses). Receipt waits hold a permit too; with <=32 wallets — the
+/// realistic Copy Mint set — every wallet still fires immediately.
+const MAX_CONCURRENT_WALLETS: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Transport abstraction
@@ -489,7 +493,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         }
 
         let chain_id = transport_chain;
-        let mut budget = BudgetGuard::new(caps.clone())?;
+        let budget = BudgetGuard::new(caps.clone())?;
         let ledger = RunLedger::new(run_id);
 
         match strategy {
@@ -499,7 +503,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                     adapter,
                     &strategy,
                     chain_id,
-                    &mut budget,
+                    &budget,
                     sim_policy,
                     &intents,
                     &ledger,
@@ -548,7 +552,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                         adapter,
                         &strategy,
                         chain_id,
-                        &mut budget,
+                        &budget,
                         sim_policy,
                         &intents,
                         &ledger,
@@ -573,7 +577,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                     adapter,
                     &strategy,
                     chain_id,
-                    &mut budget,
+                    &budget,
                     sim_policy,
                     &intents,
                     &ledger,
@@ -615,8 +619,13 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
 
     // -- standard / monitor fire -------------------------------------------
 
-    /// One ordered pass: validate → prepare (nonce, fees, gas) → simulate →
-    /// budget-reserve → sign → fanout → receipt, for every wallet once.
+    /// Concurrent pass (Phase 3): every wallet prepares (nonce, fees, gas),
+    /// simulates, reserves, signs and broadcasts in its own task, and waits
+    /// for its own receipt — wallet 2 no longer waits for wallet 1 to mine.
+    /// Safety is unchanged: the budget guard and the durable ledger reserve
+    /// atomically, nonces are per-wallet, and cancellation is checked
+    /// before signing and before broadcast in every task. Concurrency is
+    /// bounded so a large wallet set cannot stampede the RPC endpoints.
     #[allow(clippy::too_many_arguments)]
     async fn run_pass(
         &self,
@@ -624,34 +633,42 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         adapter: &str,
         strategy: &TxStrategy,
         chain_id: u64,
-        budget: &mut BudgetGuard,
+        budget: &BudgetGuard,
         sim_policy: SimulationPolicy,
         intents: &[TxIntent],
         ledger: &RunLedger,
         timing: FireTiming,
     ) {
         let nonces = NonceCoordinator::new();
-        for intent in intents {
-            if self.cancelled() {
-                self.record_state(ledger, &intent.from, 1, WalletTxState::Unknown);
-                continue;
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WALLETS));
+        futures_util::future::join_all(intents.iter().map(|intent| {
+            let permits = permits.clone();
+            let nonces = &nonces;
+            async move {
+                // Queueing for a permit is not a reason to sign after STOP.
+                let _permit = permits.acquire().await.ok();
+                if self.cancelled() {
+                    self.record_state(ledger, &intent.from, 1, WalletTxState::Unknown);
+                    return;
+                }
+                self.fire_intent(
+                    run_id,
+                    adapter,
+                    strategy,
+                    chain_id,
+                    budget,
+                    sim_policy,
+                    intent,
+                    ledger,
+                    nonces,
+                    timing,
+                    1,
+                    Confirm::WaitReceipt,
+                )
+                .await;
             }
-            self.fire_intent(
-                run_id,
-                adapter,
-                strategy,
-                chain_id,
-                budget,
-                sim_policy,
-                intent,
-                ledger,
-                &nonces,
-                timing,
-                1,
-                Confirm::WaitReceipt,
-            )
-            .await;
-        }
+        }))
+        .await;
     }
 
     /// Prepare + sign + send + confirm one intent once. Shared by standard,
@@ -663,7 +680,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         adapter: &str,
         strategy: &TxStrategy,
         chain_id: u64,
-        budget: &mut BudgetGuard,
+        budget: &BudgetGuard,
         sim_policy: SimulationPolicy,
         intent: &TxIntent,
         ledger: &RunLedger,
@@ -1265,7 +1282,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         adapter: &str,
         strategy: &TxStrategy,
         chain_id: u64,
-        budget: &mut BudgetGuard,
+        budget: &BudgetGuard,
         sim_policy: SimulationPolicy,
         intents: &[TxIntent],
         ledger: &RunLedger,
@@ -1361,7 +1378,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         adapter: &str,
         strategy: &TxStrategy,
         chain_id: u64,
-        mut budget: BudgetGuard,
+        budget: BudgetGuard,
         sim_policy: SimulationPolicy,
         intents: &[TxIntent],
         ledger: &RunLedger,
@@ -1525,7 +1542,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                         adapter,
                         strategy,
                         chain_id,
-                        &mut budget,
+                        &budget,
                         sim_policy,
                         intent,
                         ledger,
