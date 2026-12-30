@@ -29,7 +29,7 @@ simply adding features to the dashboard.
 
 ## Status (2026-12-30)
 
-Done, tested, committed on `main`:
+All six planned phases are implemented, tested and committed on `main`:
 
 - **Phase 0** — development setup on a separate branch from `ee529fb`.
 - **Phase 1 — STOP ALL** (`cd8e8bc`, `4ed551d`): genuine global emergency
@@ -49,24 +49,47 @@ Done, tested, committed on `main`:
   prepare, simulate, reserve, sign and broadcast concurrently (bounded
   at 32); receipts are waited on independently. Wallet 2 no longer
   waits for wallet 1 to mine. Budget reservations are atomic.
+- **Phase 4 — Faster detection** (`5c18a85`): detection modes `poll`
+  (~2s HTTP), `newHeads` (WebSocket new-block subscription, fastest
+  honest detection on sequencer chains like Base/Arbitrum) and
+  `pending` (Fast Copy via `newPendingTransactions`, refused at config
+  validation on chains without a public mempool). WS endpoint chain id
+  is verified before subscribing; reconnect with backoff; HTTP polling
+  always runs as fallback. Configurable confirmation depth 0–12.
+  Pending attempts require an allowlist even in dry run and pass the
+  identical simulation/ledger/STOP ALL checks; replaced source mints
+  are deduped by watched-wallet nonce. Detection block/timestamp are
+  persisted for delay visibility.
+- **Phase 5 — Smart Copy Rules** (`f2aef07`): up to 8 simultaneous
+  network profiles, each with its own watched wallets (labels +
+  enable/disable), rules and durable run allowance. Caps: max price
+  per NFT, max gas fee per wallet, max total spend per event (atomic
+  in the ledger), max wallets per event, per-chain daily cap. Modes:
+  Dry Run, Manual Approval (180s expiry, approve/reject in dashboard,
+  rules re-checked at execution), Automatic, Fast Copy. Mobile
+  dashboard with profile switcher and approval banner (EN/RU).
+- **Phase 6 — Validation**: full Rust workspace green (503 core + 179
+  server + 23 + 7, 1 pre-existing ignored), Node UI tests 20/20, live
+  server smoke test (profiles, pending-on-Base refusal, STOP ALL /
+  REARM, approval guards) with no real wallets or funds.
 
-Test state at `00b4f2e`: full Rust workspace green (500 core + 172
-server + 23 + 7, 1 pre-existing ignored), Node UI tests green. No live
-transactions, real wallets or funds have been used in development.
+Known limitations, honestly stated:
 
-Next:
-
-- **Phase 4 — Faster event detection**: WebSocket `newHeads` monitoring
-  (big win on fast chains like Base), pending-transaction monitoring
-  only where a public mempool genuinely exists (e.g. Ethereum), honest
-  per-chain capability reporting, reconnection and dedupe.
-- **Phase 5 — Smart Copy Rules UI**: watched-wallet labels and
-  enable/disable, multiple networks, max price/gas/daily/total caps,
-  max wallets per event, Dry Run / Manual Approval / Automatic / Fast
-  Copy modes, mobile-friendly dashboard.
-- **Phase 6 — Testing and validation**: cancellation, persistence,
-  partial failures, RPC disconnection/recovery, unsupported-transaction
-  rejection. No real funds.
+- Copy Mint still only reconstructs the five simple public mint shapes
+  (`mint()`, `mint(uint256)`, `publicMint(uint256)`, `mint(address)`,
+  `mint(address,uint256)`). SeaDrop/Thirdweb/proof/signature mints are
+  rejected, never guessed.
+- Pending/Fast Copy cannot see private-orderflow transactions, and a
+  source mint that is replaced or reverts after our copies broadcast
+  cannot recall them. That is the inherent Fast Copy risk.
+- Daily cap counts worst-case gas, so it can be consumed faster than
+  actual spend on high-gas days. It can never be exceeded by a fee
+  surprise.
+- Cooldown timing is in-memory only; all money/NFT/duplicate limits
+  are durable.
+- Not yet deployed to a VPS and never run with real funds. Next steps
+  are deployment, dry-run measurement against real RPC/WebSocket
+  providers, then burner-wallet live tests with tiny caps.
 
 ## Safety rules (non-negotiable)
 
