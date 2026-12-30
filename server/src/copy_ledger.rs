@@ -1,0 +1,810 @@
+//! Persistent Copy Mint safety ledger (smart-copy-engine, Phase 2).
+//!
+//! SQLite file `safety-ledger.db` beside `config.json` / `copy_mint.json`.
+//! It is the durable memory that the old in-memory budget lacked:
+//!
+//! * **Daily spending cap** — every live wallet attempt reserves
+//!   `mint value + worst-case gas fee` here *before* it is signed (the
+//!   strategy engine's `PersistentBudget` hook). Restarting the server or
+//!   stopping/starting Copy Mint cannot reset the day's total.
+//! * **Per-run / per-wallet NFT limits** — counted from the same rows, so
+//!   they survive restarts too. A "run" is one Start of the monitor; its key
+//!   is stored in `copy_mint_run.json`, so a restart mid-run continues the
+//!   same run instead of quietly granting a fresh allowance.
+//! * **Duplicate protection** — `UNIQUE(chain_id, source_tx)`; a source mint
+//!   can only ever be attempted once, across restarts.
+//! * **Execution history** — every event and per-wallet outcome, beyond the
+//!   50 in-memory dashboard events.
+//!
+//! Money accounting is deliberately conservative: a reservation counts
+//! against the daily cap from the moment it is recorded until it is
+//! *released*, and release only happens when the attempt provably never
+//! left the process (rejected/cancelled before broadcast). Broadcast,
+//! reverted, dropped and unknown attempts keep counting — the fee may
+//! still be paid. The reserved fee is the worst case (`gas_limit ×
+//! max_fee`), so the cap is never exceeded by a fee surprise.
+//!
+//! Fail closed: if this file cannot be opened or written, live Copy Mint
+//! refuses to start / sign. A corrupt file is **never** silently reset —
+//! that would erase the day's spending. The operator must inspect it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256, U256};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+
+use minter_core::strategy::{PersistentBudget, WalletTxState};
+
+pub const FILE_NAME: &str = "safety-ledger.db";
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = "
+CREATE TABLE IF NOT EXISTS copy_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    chain_id      INTEGER NOT NULL,
+    chain         TEXT    NOT NULL,
+    source_tx     TEXT    NOT NULL,
+    source_wallet TEXT    NOT NULL,
+    source_nonce  INTEGER,
+    contract      TEXT    NOT NULL,
+    signature     TEXT    NOT NULL,
+    quantity      INTEGER NOT NULL,
+    value_wei     TEXT    NOT NULL,
+    dry_run       INTEGER NOT NULL,
+    run_key       TEXT    NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'started',
+    created_at    INTEGER NOT NULL,
+    finished_at   INTEGER,
+    UNIQUE(chain_id, source_tx)
+);
+CREATE TABLE IF NOT EXISTS copy_attempts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id         INTEGER NOT NULL REFERENCES copy_events(id),
+    wallet           TEXT    NOT NULL,
+    quantity         INTEGER NOT NULL,
+    value_wei        TEXT    NOT NULL,
+    fee_upper_wei    TEXT    NOT NULL,
+    reserved_wei     TEXT    NOT NULL,
+    day              TEXT    NOT NULL,
+    state            TEXT    NOT NULL DEFAULT 'reserved',
+    tx_hash          TEXT,
+    nonce            INTEGER,
+    gas_used         INTEGER,
+    error            TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    UNIQUE(event_id, wallet)
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_day ON copy_attempts(day, state);
+CREATE INDEX IF NOT EXISTS idx_events_run ON copy_events(run_key);
+CREATE INDEX IF NOT EXISTS idx_attempts_event ON copy_attempts(event_id);
+";
+
+pub fn path_beside_config(config_path: &Path) -> PathBuf {
+    config_path.with_file_name(FILE_NAME)
+}
+
+/// UTC day key `YYYY-MM-DD` for a unix timestamp. The daily cap resets at
+/// UTC midnight; the dashboard says so explicitly.
+pub fn day_key(unix_sec: u64) -> String {
+    // Civil-from-days algorithm (Howard Hinnant), no chrono dependency.
+    let days = (unix_sec / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn wei(s: &str) -> U256 {
+    U256::from_str_radix(s, 10).unwrap_or(U256::MAX)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerEvent {
+    pub at: u64,
+    pub source_tx: String,
+    pub contract: String,
+    pub dry_run: bool,
+    pub quantity: u32,
+    pub status: String,
+    pub results: Vec<LedgerAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerAttempt {
+    pub address: String,
+    pub status: String,
+    pub tx_hash: Option<String>,
+    pub gas_used: Option<u64>,
+}
+
+pub struct NewEvent<'a> {
+    pub chain_id: u64,
+    pub chain: &'a str,
+    pub source_tx: &'a str,
+    pub source_wallet: &'a str,
+    pub source_nonce: Option<u64>,
+    pub contract: &'a str,
+    pub signature: &'a str,
+    pub quantity: u32,
+    pub value_wei: U256,
+    pub dry_run: bool,
+    pub run_key: &'a str,
+    pub at: u64,
+}
+
+pub enum BeginEvent {
+    Started(i64),
+    /// This source mint was already attempted (possibly before a restart).
+    Duplicate,
+}
+
+pub struct CopyLedger {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl CopyLedger {
+    /// Open (creating if needed) and migrate. Unlike the market DB, a
+    /// corrupt safety ledger is an error, never a silent fresh start.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)
+            .map_err(|e| format!("safety ledger {}: {e}", path.display()))?;
+        let ledger = Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        };
+        ledger.migrate()?;
+        // Prove the file is really a readable database now, not at the
+        // first live mint.
+        ledger
+            .conn
+            .lock()
+            .query_row("SELECT count(*) FROM copy_events", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| {
+                format!(
+                    "safety ledger {} is unreadable ({e}) — live Copy Mint stays blocked; \
+                     inspect or move the file manually, it is never reset automatically",
+                    path.display()
+                )
+            })?;
+        Ok(ledger)
+    }
+
+    fn migrate(&self) -> Result<(), String> {
+        let conn = self.conn.lock();
+        let run = |conn: &Connection| -> rusqlite::Result<()> {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            // FULL: a reservation must survive a power cut before signing.
+            conn.pragma_update(None, "synchronous", "FULL")?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if v < 1 {
+                conn.execute_batch(SCHEMA_V1)?;
+            }
+            if v < SCHEMA_VERSION {
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            Ok(())
+        };
+        run(&conn).map_err(|e| format!("safety ledger {}: {e}", self.path.display()))
+    }
+
+    /// Record a source mint before any wallet is attempted. The UNIQUE
+    /// constraint is the duplicate protection; it holds across restarts and
+    /// concurrent callers.
+    pub fn begin_event(&self, ev: &NewEvent<'_>) -> Result<BeginEvent, String> {
+        let conn = self.conn.lock();
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO copy_events
+                 (chain_id, chain, source_tx, source_wallet, source_nonce, contract,
+                  signature, quantity, value_wei, dry_run, run_key, status, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'started',?12)",
+                params![
+                    ev.chain_id as i64,
+                    ev.chain,
+                    ev.source_tx,
+                    ev.source_wallet,
+                    ev.source_nonce.map(|n| n as i64),
+                    ev.contract,
+                    ev.signature,
+                    ev.quantity as i64,
+                    ev.value_wei.to_string(),
+                    ev.dry_run as i64,
+                    ev.run_key,
+                    ev.at as i64,
+                ],
+            )
+            .map_err(|e| format!("safety ledger write failed: {e}"))?;
+        if inserted == 0 {
+            return Ok(BeginEvent::Duplicate);
+        }
+        Ok(BeginEvent::Started(conn.last_insert_rowid()))
+    }
+
+    pub fn finish_event(&self, event_id: i64, status: &str, at: u64) {
+        let _ = self.conn.lock().execute(
+            "UPDATE copy_events SET status=?1, finished_at=?2 WHERE id=?3",
+            params![status, at as i64, event_id],
+        );
+    }
+
+    /// Was this source mint already attempted (any run, any restart)?
+    pub fn seen(&self, chain_id: u64, source_tx: &str) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT 1 FROM copy_events WHERE chain_id=?1 AND source_tx=?2",
+                params![chain_id as i64, source_tx],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|o| o.is_some())
+            .map_err(|e| format!("safety ledger read failed: {e}"))
+    }
+
+    /// Wei counted against today's cap: every reservation not released.
+    pub fn spent_on(&self, day: &str) -> Result<U256, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT reserved_wei FROM copy_attempts WHERE day=?1 AND state != 'released'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![day], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut total = U256::ZERO;
+        for row in rows {
+            total = total.saturating_add(wei(&row.map_err(|e| e.to_string())?));
+        }
+        Ok(total)
+    }
+
+    /// NFTs counted for one run (live attempts only; dry runs never spend
+    /// the live allowance), optionally for one wallet.
+    pub fn run_nfts(&self, run_key: &str, wallet: Option<&str>) -> Result<u32, String> {
+        let conn = self.conn.lock();
+        let sql = "SELECT COALESCE(SUM(a.quantity),0) FROM copy_attempts a
+                   JOIN copy_events e ON e.id = a.event_id
+                   WHERE e.run_key=?1 AND e.dry_run=0 AND a.state != 'released'
+                     AND (?2 IS NULL OR a.wallet=?2)";
+        let n: i64 = conn
+            .query_row(sql, params![run_key, wallet], |r| r.get(0))
+            .map_err(|e| format!("safety ledger read failed: {e}"))?;
+        Ok(n.max(0) as u32)
+    }
+
+    /// The atomic heart of Phase 2: check the daily cap and the run NFT
+    /// limits and insert the reservation in ONE immediate transaction, so
+    /// concurrent events cannot both pass the same headroom.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_attempt(
+        &self,
+        event_id: i64,
+        run_key: &str,
+        wallet: &str,
+        quantity: u32,
+        value_wei: U256,
+        fee_upper_wei: U256,
+        day: &str,
+        at: u64,
+        daily_cap_wei: U256,
+        per_wallet_cap: u32,
+        total_cap: u32,
+    ) -> Result<(), String> {
+        let reserved = value_wei
+            .checked_add(fee_upper_wei)
+            .ok_or("reservation amount overflow")?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("safety ledger unavailable: {e}"))?;
+
+        // Daily cap (all chains share the operator's one daily budget).
+        let mut stmt = tx
+            .prepare(
+                "SELECT reserved_wei FROM copy_attempts WHERE day=?1 AND state != 'released'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![day], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut spent = U256::ZERO;
+        for row in rows {
+            spent = spent.saturating_add(wei(&row.map_err(|e| e.to_string())?));
+        }
+        drop(stmt);
+        if spent.saturating_add(reserved) > daily_cap_wei {
+            return Err(format!(
+                "daily spending cap reached ({} of {} native used today, UTC)",
+                minter_core::amount::wei_to_eth_string(spent),
+                minter_core::amount::wei_to_eth_string(daily_cap_wei)
+            ));
+        }
+
+        // Run NFT limits, counted from durable rows.
+        let count = |wallet: Option<&str>| -> Result<i64, String> {
+            tx.query_row(
+                "SELECT COALESCE(SUM(a.quantity),0) FROM copy_attempts a
+                 JOIN copy_events e ON e.id = a.event_id
+                 WHERE e.run_key=?1 AND e.dry_run=0 AND a.state != 'released'
+                   AND (?2 IS NULL OR a.wallet=?2)",
+                params![run_key, wallet],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        };
+        if count(Some(wallet))? + quantity as i64 > per_wallet_cap as i64 {
+            return Err("per-wallet NFT limit for this run reached".into());
+        }
+        if count(None)? + quantity as i64 > total_cap as i64 {
+            return Err("total NFT limit for this run reached".into());
+        }
+
+        tx.execute(
+            "INSERT INTO copy_attempts
+             (event_id, wallet, quantity, value_wei, fee_upper_wei, reserved_wei,
+              day, state, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'reserved',?8,?8)",
+            params![
+                event_id,
+                wallet,
+                quantity as i64,
+                value_wei.to_string(),
+                fee_upper_wei.to_string(),
+                reserved.to_string(),
+                day,
+                at as i64,
+            ],
+        )
+        .map_err(|e| format!("safety ledger write failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("safety ledger commit failed: {e}"))?;
+        Ok(())
+    }
+
+    fn update_attempt(&self, event_id: i64, wallet: &str, sql: &str, extra: &[&dyn rusqlite::ToSql]) {
+        let conn = self.conn.lock();
+        let mut params: Vec<&dyn rusqlite::ToSql> = extra.to_vec();
+        let at = crate::state::now_unix() as i64;
+        params.push(&at);
+        params.push(&event_id);
+        params.push(&wallet);
+        if let Err(e) = conn.execute(sql, params.as_slice()) {
+            // Never silent: the money stays counted (safe direction), but
+            // the operator/log must know the record is stale.
+            eprintln!("[ledger] attempt update failed (event {event_id}, {wallet}): {e}");
+        }
+    }
+
+    pub fn mark_broadcast(&self, event_id: i64, wallet: &str, tx_hash: &str, nonce: u64) {
+        self.update_attempt(
+            event_id,
+            wallet,
+            "UPDATE copy_attempts SET state='broadcast', tx_hash=?1, nonce=?2, updated_at=?3
+             WHERE event_id=?4 AND wallet=?5 AND state='reserved'",
+            &[&tx_hash, &(nonce as i64)],
+        );
+    }
+
+    pub fn settle_attempt(
+        &self,
+        event_id: i64,
+        wallet: &str,
+        state: &str,
+        gas_used: Option<u64>,
+        error: Option<&str>,
+    ) {
+        self.update_attempt(
+            event_id,
+            wallet,
+            "UPDATE copy_attempts SET state=?1, gas_used=COALESCE(?2, gas_used),
+             error=COALESCE(?3, error), updated_at=?4
+             WHERE event_id=?5 AND wallet=?6 AND state != 'released'",
+            &[&state, &gas_used.map(|g| g as i64), &error],
+        );
+    }
+
+    /// Return a reservation that provably never left the process.
+    pub fn release_attempt(&self, event_id: i64, wallet: &str) {
+        self.update_attempt(
+            event_id,
+            wallet,
+            "UPDATE copy_attempts SET state='released', updated_at=?1
+             WHERE event_id=?2 AND wallet=?3 AND state='reserved'",
+            &[],
+        );
+    }
+
+    /// Record a dry-run wallet outcome (history only; never counted).
+    pub fn record_dry_attempt(
+        &self,
+        event_id: i64,
+        wallet: &str,
+        quantity: u32,
+        status: &str,
+        gas_used: Option<u64>,
+        error: Option<&str>,
+        at: u64,
+    ) {
+        let _ = self.conn.lock().execute(
+            "INSERT OR REPLACE INTO copy_attempts
+             (event_id, wallet, quantity, value_wei, fee_upper_wei, reserved_wei,
+              day, state, gas_used, error, created_at, updated_at)
+             VALUES (?1,?2,?3,'0','0','0',?4,?5,?6,?7,?8,?8)",
+            params![
+                event_id,
+                wallet,
+                quantity as i64,
+                day_key(at),
+                status,
+                gas_used.map(|g| g as i64),
+                error,
+                at as i64,
+            ],
+        );
+    }
+
+    /// Newest-first durable history for the dashboard.
+    pub fn recent_events(&self, limit: usize) -> Result<Vec<LedgerEvent>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, created_at, source_tx, contract, dry_run, quantity, status
+                 FROM copy_events ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let events = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    LedgerEvent {
+                        at: r.get::<_, i64>(1)? as u64,
+                        source_tx: r.get(2)?,
+                        contract: r.get(3)?,
+                        dry_run: r.get::<_, i64>(4)? != 0,
+                        quantity: r.get::<_, i64>(5)? as u32,
+                        status: r.get(6)?,
+                        results: vec![],
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        let mut out = Vec::with_capacity(events.len());
+        for (id, mut event) in events {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT wallet, state, tx_hash, gas_used FROM copy_attempts
+                     WHERE event_id=?1 ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            event.results = stmt
+                .query_map(params![id], |r| {
+                    Ok(LedgerAttempt {
+                        address: r.get(0)?,
+                        status: r.get(1)?,
+                        tx_hash: r.get(2)?,
+                        gas_used: r.get::<_, Option<i64>>(3)?.map(|g| g as u64),
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            out.push(event);
+        }
+        Ok(out)
+    }
+}
+
+/// Engine hook binding one Copy Mint event to the ledger.
+pub struct LedgerBudget {
+    ledger: Arc<CopyLedger>,
+    event_id: i64,
+    run_key: String,
+    daily_cap_wei: U256,
+    per_wallet_cap: u32,
+    total_cap: u32,
+}
+
+impl LedgerBudget {
+    pub fn new(
+        ledger: Arc<CopyLedger>,
+        event_id: i64,
+        run_key: String,
+        daily_cap_wei: U256,
+        per_wallet_cap: u32,
+        total_cap: u32,
+    ) -> Self {
+        Self {
+            ledger,
+            event_id,
+            run_key,
+            daily_cap_wei,
+            per_wallet_cap,
+            total_cap,
+        }
+    }
+}
+
+fn wallet_key(wallet: &Address) -> String {
+    format!("{wallet:?}").to_ascii_lowercase()
+}
+
+impl PersistentBudget for LedgerBudget {
+    fn reserve(
+        &self,
+        wallet: &Address,
+        quantity: u32,
+        value: U256,
+        fee_upper: U256,
+    ) -> Result<(), String> {
+        let at = crate::state::now_unix();
+        self.ledger.reserve_attempt(
+            self.event_id,
+            &self.run_key,
+            &wallet_key(wallet),
+            quantity,
+            value,
+            fee_upper,
+            &day_key(at),
+            at,
+            self.daily_cap_wei,
+            self.per_wallet_cap,
+            self.total_cap,
+        )
+    }
+
+    fn broadcast(&self, wallet: &Address, hash: B256, nonce: u64) {
+        self.ledger
+            .mark_broadcast(self.event_id, &wallet_key(wallet), &format!("{hash:?}"), nonce);
+    }
+
+    fn settle(&self, wallet: &Address, state: WalletTxState, gas_used: Option<u64>) {
+        let label = match state {
+            WalletTxState::ConfirmedSuccess => "confirmed",
+            WalletTxState::ConfirmedRevert => "reverted",
+            WalletTxState::Dropped => "dropped",
+            WalletTxState::Replaced => "replaced",
+            WalletTxState::Unknown => "unknown",
+            WalletTxState::Broadcast => "broadcast",
+            _ => "unknown",
+        };
+        self.ledger
+            .settle_attempt(self.event_id, &wallet_key(wallet), label, gas_used, None);
+    }
+
+    fn release(&self, wallet: &Address) {
+        self.ledger.release_attempt(self.event_id, &wallet_key(wallet));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger(name: &str) -> (Arc<CopyLedger>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "minter-ledger-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        (Arc::new(CopyLedger::open(&path).unwrap()), path)
+    }
+
+    fn event<'a>(source_tx: &'a str, run_key: &'a str) -> NewEvent<'a> {
+        NewEvent {
+            chain_id: 8453,
+            chain: "base",
+            source_tx,
+            source_wallet: "0x1111111111111111111111111111111111111111",
+            source_nonce: Some(7),
+            contract: "0x2222222222222222222222222222222222222222",
+            signature: "mint(uint256)",
+            quantity: 1,
+            value_wei: U256::from(10u64),
+            dry_run: false,
+            run_key,
+            at: 1_800_000_000,
+        }
+    }
+
+    fn started(l: &CopyLedger, tx: &str, run: &str) -> i64 {
+        match l.begin_event(&event(tx, run)).unwrap() {
+            BeginEvent::Started(id) => id,
+            BeginEvent::Duplicate => panic!("unexpected duplicate"),
+        }
+    }
+
+    #[test]
+    fn day_key_is_utc_calendar() {
+        assert_eq!(day_key(0), "1970-01-01");
+        assert_eq!(day_key(1_800_000_000), "2027-01-15");
+        assert_eq!(day_key(1_800_000_000 + 86_400), "2027-01-16");
+    }
+
+    #[test]
+    fn duplicate_source_mint_is_rejected_across_reopen() {
+        let (l, path) = ledger("dup");
+        started(&l, "0xaaa", "run-1");
+        assert!(matches!(
+            l.begin_event(&event("0xaaa", "run-2")).unwrap(),
+            BeginEvent::Duplicate
+        ));
+        drop(l);
+        let l = CopyLedger::open(&path).unwrap();
+        assert!(l.seen(8453, "0xaaa").unwrap());
+        assert!(matches!(
+            l.begin_event(&event("0xaaa", "run-3")).unwrap(),
+            BeginEvent::Duplicate
+        ));
+        // Same hash on another chain is a different event.
+        let mut other = event("0xaaa", "run-3");
+        other.chain_id = 1;
+        assert!(matches!(l.begin_event(&other).unwrap(), BeginEvent::Started(_)));
+    }
+
+    #[test]
+    fn daily_cap_counts_reservations_until_released_and_survives_reopen() {
+        let (l, path) = ledger("daily");
+        let day = day_key(1_800_000_000);
+        let cap = U256::from(100u64);
+        let e1 = started(&l, "0x1", "run-1");
+        l.reserve_attempt(e1, "run-1", "0xw1", 1, U256::from(40u64), U256::from(20u64),
+                          &day, 1_800_000_000, cap, 5, 5)
+            .unwrap();
+        // 60 reserved; another 60 would exceed 100.
+        let e2 = started(&l, "0x2", "run-1");
+        assert!(l
+            .reserve_attempt(e2, "run-1", "0xw2", 1, U256::from(40u64), U256::from(20u64),
+                             &day, 1_800_000_000, cap, 5, 5)
+            .unwrap_err()
+            .contains("daily spending cap"));
+        // A new day has fresh headroom.
+        l.reserve_attempt(e2, "run-1", "0xw2", 1, U256::from(40u64), U256::from(20u64),
+                          "2027-01-16", 1_800_086_400, cap, 5, 5)
+            .unwrap();
+        // Release (never broadcast) returns today's headroom.
+        l.release_attempt(e1, "0xw1");
+        assert_eq!(l.spent_on(&day).unwrap(), U256::ZERO);
+        let e3 = started(&l, "0x3", "run-1");
+        l.reserve_attempt(e3, "run-1", "0xw1", 1, U256::from(90u64), U256::from(10u64),
+                          &day, 1_800_000_100, cap, 5, 5)
+            .unwrap();
+        drop(l);
+        // Restart: the day's spending is still counted.
+        let l = CopyLedger::open(&path).unwrap();
+        assert_eq!(l.spent_on(&day).unwrap(), cap);
+    }
+
+    #[test]
+    fn broadcast_and_unknown_keep_counting_released_does_not() {
+        let (l, _) = ledger("states");
+        let day = day_key(1_800_000_000);
+        let cap = U256::from(1_000u64);
+        for (i, tx) in ["0xa", "0xb", "0xc"].iter().enumerate() {
+            let e = started(&l, tx, "run-1");
+            l.reserve_attempt(e, "run-1", &format!("0xw{i}"), 1, U256::from(10u64),
+                              U256::from(5u64), &day, 1_800_000_000, cap, 5, 5)
+                .unwrap();
+            match i {
+                0 => {
+                    l.mark_broadcast(e, "0xw0", "0xhash", 3);
+                    l.settle_attempt(e, "0xw0", "reverted", Some(21_000), None);
+                }
+                1 => l.settle_attempt(e, "0xw1", "unknown", None, None),
+                _ => l.release_attempt(e, "0xw2"),
+            }
+        }
+        assert_eq!(l.spent_on(&day).unwrap(), U256::from(30u64));
+        // A released attempt cannot later be settled back into counting.
+        let events = l.recent_events(10).unwrap();
+        assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn run_nft_limits_are_durable_and_per_wallet() {
+        let (l, path) = ledger("runlimits");
+        let day = day_key(1_800_000_000);
+        let cap = U256::from(1_000_000u64);
+        let e1 = started(&l, "0x1", "run-1");
+        l.reserve_attempt(e1, "run-1", "0xw1", 2, U256::ZERO, U256::from(1u64),
+                          &day, 1_800_000_000, cap, 2, 3)
+            .unwrap();
+        // Per-wallet cap (2) reached for w1.
+        let e2 = started(&l, "0x2", "run-1");
+        assert!(l
+            .reserve_attempt(e2, "run-1", "0xw1", 1, U256::ZERO, U256::from(1u64),
+                             &day, 1_800_000_000, cap, 2, 3)
+            .unwrap_err()
+            .contains("per-wallet"));
+        // w2 may take the last slot of the total cap (3).
+        l.reserve_attempt(e2, "run-1", "0xw2", 1, U256::ZERO, U256::from(1u64),
+                          &day, 1_800_000_000, cap, 2, 3)
+            .unwrap();
+        let e3 = started(&l, "0x3", "run-1");
+        assert!(l
+            .reserve_attempt(e3, "run-1", "0xw3", 1, U256::ZERO, U256::from(1u64),
+                             &day, 1_800_000_000, cap, 2, 3)
+            .unwrap_err()
+            .contains("total NFT limit"));
+        drop(l);
+        let l = CopyLedger::open(&path).unwrap();
+        assert_eq!(l.run_nfts("run-1", None).unwrap(), 3);
+        assert_eq!(l.run_nfts("run-1", Some("0xw1")).unwrap(), 2);
+        assert_eq!(l.run_nfts("run-2", None).unwrap(), 0);
+    }
+
+    #[test]
+    fn concurrent_reservations_cannot_both_pass_the_daily_cap() {
+        let (l, _) = ledger("race");
+        let day = day_key(1_800_000_000);
+        let cap = U256::from(100u64);
+        let mut handles = vec![];
+        for i in 0..8 {
+            let l = l.clone();
+            let day = day.clone();
+            handles.push(std::thread::spawn(move || {
+                let tx = format!("0x{i}");
+                let e = started(&l, &tx, "run-1");
+                l.reserve_attempt(e, "run-1", &format!("0xw{i}"), 1, U256::from(60u64),
+                                  U256::ZERO, &day, 1_800_000_000, cap, 100, 100)
+                    .is_ok()
+            }));
+        }
+        let ok = handles.into_iter().map(|h| h.join().unwrap()).filter(|b| *b).count();
+        assert_eq!(ok, 1, "only one 60-of-100 reservation may pass");
+        assert_eq!(l.spent_on(&day).unwrap(), U256::from(60u64));
+    }
+
+    #[test]
+    fn corrupt_ledger_fails_closed_instead_of_resetting() {
+        let dir = std::env::temp_dir().join(format!("minter-ledger-test-{}-corrupt", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        std::fs::write(&path, b"this is not sqlite at all, just text padding........").unwrap();
+        let err = CopyLedger::open(&path).err().unwrap();
+        assert!(err.contains("safety ledger"), "{err}");
+        // The file is untouched for manual inspection.
+        assert!(std::fs::read(&path).unwrap().starts_with(b"this is not sqlite"));
+    }
+
+    #[test]
+    fn dry_attempts_are_history_only() {
+        let (l, _) = ledger("dry");
+        let mut ev = event("0xdry", "run-1");
+        ev.dry_run = true;
+        let id = match l.begin_event(&ev).unwrap() {
+            BeginEvent::Started(id) => id,
+            BeginEvent::Duplicate => panic!(),
+        };
+        l.record_dry_attempt(id, "0xw1", 1, "dry_run_ok", Some(50_000), None, 1_800_000_000);
+        l.finish_event(id, "completed", 1_800_000_001);
+        assert_eq!(l.spent_on(&day_key(1_800_000_000)).unwrap(), U256::ZERO);
+        assert_eq!(l.run_nfts("run-1", None).unwrap(), 0);
+        let events = l.recent_events(5).unwrap();
+        assert_eq!(events[0].results[0].status, "dry_run_ok");
+    }
+}

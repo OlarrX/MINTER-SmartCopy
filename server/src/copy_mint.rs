@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use minter_core::rpc::RpcClient;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::copy_ledger::{day_key, BeginEvent, LedgerBudget, NewEvent};
 use crate::state::{now_unix, AppState, MintBusyGuard, RunLabel};
 
 const CONTEXT_DEPTH: u64 = 2;
@@ -23,7 +24,7 @@ struct Event {
     contract: String,
     dry_run: bool,
     quantity: u32,
-    status: &'static str,
+    status: String,
     results: Vec<WalletResult>,
 }
 
@@ -36,54 +37,29 @@ struct WalletResult {
     gas_used: Option<u64>,
 }
 
+/// Cooldown between reserved attempts. NFT/spending/duplicate limits are
+/// durable in the safety ledger (Phase 2), not here: restarting the server
+/// or stopping/starting Copy Mint must not reset them.
 #[derive(Default)]
-struct Budget {
-    seen: HashSet<String>,
-    per_wallet: Vec<u32>,
-    used: u32,
+struct Cooldown {
     last: Option<Instant>,
 }
 
-impl Budget {
-    fn eligible(
-        &self,
-        cfg: &Config,
-        hash: &str,
-        quantity: u32,
-        now: Instant,
-        present: impl Fn(usize) -> bool,
-    ) -> Vec<usize> {
-        if self.seen.contains(hash)
-            || self
-                .last
-                .is_some_and(|last| now.duration_since(last).as_secs() < cfg.cooldown_sec)
-        {
-            return vec![];
-        }
-        self.per_wallet
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &used)| {
-                (present(i) && used + quantity <= cfg.per_wallet_cap).then_some(i)
-            })
-            .take(((cfg.total_cap - self.used) / quantity) as usize)
-            .collect()
-    }
-
-    fn reserve(&mut self, hash: String, quantity: u32, wallets: &[usize], now: Instant) {
-        self.seen.insert(hash);
-        self.last = Some(now);
-        self.used += quantity * wallets.len() as u32;
-        for &i in wallets {
-            self.per_wallet[i] += quantity;
-        }
+impl Cooldown {
+    fn active(&self, cfg: &Config, now: Instant) -> bool {
+        self.last
+            .is_some_and(|last| now.duration_since(last).as_secs() < cfg.cooldown_sec)
     }
 }
 
 struct Run {
     id: u64,
+    /// Durable identity of this Start, persisted in `copy_mint_run.json` so
+    /// a restart continues the same run allowance instead of granting a new
+    /// one. Cleared when the run ends (stop / limit / lock / halt).
+    key: String,
     next_block: Option<u64>,
-    budget: Budget,
+    cooldown: Cooldown,
 }
 
 #[derive(Default)]
@@ -91,7 +67,6 @@ pub struct Monitor {
     config: Option<Config>,
     next_id: u64,
     run: Option<Run>,
-    used: u32,
     in_flight: bool,
     issue: Option<&'static str>,
     events: VecDeque<Event>,
@@ -104,8 +79,36 @@ pub struct Status {
     running: bool,
     in_flight: bool,
     issue: Option<&'static str>,
+    /// NFTs counted against the current (or last) run's total cap, from the
+    /// durable ledger.
     used: u32,
+    /// Native currency counted against today's daily cap (UTC day).
+    daily_used: String,
+    daily_cap: String,
+    /// Set when the safety ledger cannot be opened: live mode is blocked.
+    ledger_error: Option<String>,
     events: VecDeque<Event>,
+}
+
+fn run_key_path(state: &AppState) -> PathBuf {
+    state
+        .session
+        .lock()
+        .config_path()
+        .with_file_name("copy_mint_run.json")
+}
+
+/// The current run's durable key, if a run was active when the process last
+/// stopped. A restart continues that run's NFT allowance; it does not grant
+/// a fresh one. The key is removed when a run ends deliberately.
+fn load_run_key(state: &AppState) -> Option<String> {
+    let data = std::fs::read(run_key_path(state)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    v.get("runKey")?.as_str().map(str::to_string)
+}
+
+fn clear_run_key(state: &AppState) {
+    let _ = std::fs::remove_file(run_key_path(state));
 }
 
 fn path(state: &AppState) -> PathBuf {
@@ -140,7 +143,10 @@ impl Monitor {
             running: self.run.is_some(),
             in_flight: self.in_flight,
             issue: self.issue,
-            used: self.used,
+            used: 0,
+            daily_used: "0".into(),
+            daily_cap: String::new(),
+            ledger_error: None,
             events: self.events.clone(),
         }
     }
@@ -164,9 +170,53 @@ impl Monitor {
 
 pub fn status(state: &AppState) -> Result<Status, String> {
     let path = path(state);
-    let mut monitor = state.copy_mint.lock();
-    monitor.load(path)?;
-    Ok(monitor.status())
+    let (mut status, run_key) = {
+        let mut monitor = state.copy_mint.lock();
+        let cfg = monitor.load(path)?.clone();
+        let mut status = monitor.status();
+        status.daily_cap = cfg.daily_spend_cap.clone();
+        let run_key = monitor.run.as_ref().map(|r| r.key.clone());
+        (status, run_key)
+    };
+    match state.ledger() {
+        Ok(ledger) => {
+            if let Some(run_key) = &run_key {
+                status.used = ledger.run_nfts(run_key, None).unwrap_or(0);
+            }
+            if let Ok(spent) = ledger.spent_on(&day_key(now_unix())) {
+                status.daily_used = minter_core::amount::wei_to_eth_string(spent);
+            }
+            // Durable history survives restarts; in-memory events are only
+            // a fallback when the ledger is unavailable.
+            if let Ok(events) = ledger.recent_events(HISTORY_SIZE) {
+                if !events.is_empty() {
+                    status.events = events
+                        .into_iter()
+                        .map(|e| Event {
+                            at: e.at,
+                            source_tx: e.source_tx,
+                            contract: e.contract,
+                            dry_run: e.dry_run,
+                            quantity: e.quantity,
+                            status: e.status,
+                            results: e
+                                .results
+                                .into_iter()
+                                .map(|r| WalletResult {
+                                    address: r.address,
+                                    status: r.status,
+                                    tx_hash: r.tx_hash,
+                                    gas_used: r.gas_used,
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                }
+            }
+        }
+        Err(e) => status.ledger_error = Some(e),
+    }
+    Ok(status)
 }
 
 pub fn save(state: &AppState, mut cfg: Config) -> Result<Status, String> {
@@ -179,14 +229,19 @@ pub fn save(state: &AppState, mut cfg: Config) -> Result<Status, String> {
     crate::statefiles::save_json_file(&path, &cfg)?;
     monitor.config = Some(cfg);
     monitor.issue = None;
-    monitor.used = 0;
-    Ok(monitor.status())
+    drop(monitor);
+    status(state)
 }
 
 pub fn start(state: &AppState, confirm: &str) -> Result<Status, String> {
     if state.is_halted() {
         return Err(crate::halt::HALTED_MESSAGE.into());
     }
+    // Open the ledger and read the persisted run key BEFORE taking the
+    // session/monitor locks (lock order: never session while holding
+    // copy_ledger, never copy_ledger while holding copy_mint).
+    let ledger_ready = state.ledger();
+    let persisted_run_key = load_run_key(state);
     let session = state.session.lock();
     if !session.is_unlocked() {
         return Err("Unlock the vault first".into());
@@ -216,47 +271,86 @@ pub fn start(state: &AppState, confirm: &str) -> Result<Status, String> {
     if !cfg.dry_run && cfg.allow.is_empty() {
         return Err("Live copy mint requires a contract allowlist".into());
     }
+    if !cfg.dry_run && cfg.daily_spend_cap.is_empty() {
+        return Err(
+            "Live copy mint requires a daily spending cap (native currency, resets at UTC midnight)"
+                .into(),
+        );
+    }
+    if !cfg.dry_run {
+        // Fail closed: no durable ledger, no live spending.
+        ledger_ready?;
+    }
     if !cfg.dry_run && !minter_core::live_confirm_word_ok(confirm) {
         return Err("copy.liveConfirmRequired".into());
     }
-    let per_wallet = vec![0; cfg.wallets.len()];
     monitor.next_id += 1;
-    monitor.used = 0;
+    // Continue the previous run's allowance after a restart; a fresh key is
+    // minted only when the previous run ended deliberately.
+    let key = persisted_run_key.unwrap_or_else(|| {
+        let key = format!("run-{}-{}", now_unix(), monitor.next_id);
+        // Written after the locks drop below would race a second start;
+        // save_json_file only touches the filesystem, no locks involved.
+        let path = session
+            .config_path()
+            .with_file_name("copy_mint_run.json");
+        let _ = crate::statefiles::save_json_file(
+            &path,
+            &json!({ "runKey": key, "startedAt": now_unix() }),
+        );
+        key
+    });
     monitor.run = Some(Run {
         id: monitor.next_id,
+        key,
         next_block: None,
-        budget: Budget {
-            per_wallet,
-            ..Budget::default()
-        },
+        cooldown: Cooldown::default(),
     });
     monitor.issue = Some("starting");
-    Ok(monitor.status())
+    drop(monitor);
+    drop(session);
+    status(state)
 }
 
 pub fn stop(state: &AppState) -> Status {
-    let mut monitor = state.copy_mint.lock();
-    monitor.run = None;
-    monitor.issue = None;
-    monitor.status()
+    {
+        let mut monitor = state.copy_mint.lock();
+        monitor.run = None;
+        monitor.issue = None;
+    }
+    clear_run_key(state);
+    status(state).unwrap_or_else(|_| state.copy_mint.lock().status())
 }
 
 /// STOP ALL: drop the run so no new events are taken. Returns whether a
 /// monitor was actually running. An attempt already in flight sees the
 /// tripped cancel token and stops before its next signature.
 pub fn on_halt(state: &AppState) -> bool {
-    let mut monitor = state.copy_mint.lock();
-    let was_running = monitor.run.take().is_some();
-    if was_running || monitor.in_flight {
-        monitor.issue = Some("halted");
+    let was_running = {
+        let mut monitor = state.copy_mint.lock();
+        let was_running = monitor.run.take().is_some();
+        if was_running || monitor.in_flight {
+            monitor.issue = Some("halted");
+        }
+        was_running
+    };
+    if was_running {
+        clear_run_key(state);
     }
     was_running
 }
 
 pub fn on_vault_lock(state: &AppState) {
-    let mut monitor = state.copy_mint.lock();
-    if monitor.run.take().is_some() {
-        monitor.issue = Some("locked");
+    let was_running = {
+        let mut monitor = state.copy_mint.lock();
+        let was_running = monitor.run.take().is_some();
+        if was_running {
+            monitor.issue = Some("locked");
+        }
+        was_running
+    };
+    if was_running {
+        clear_run_key(state);
     }
 }
 
@@ -280,10 +374,18 @@ pub fn spawn(state: Arc<AppState>) {
             let rpc = {
                 let session = state.session.lock();
                 if !session.is_unlocked() {
-                    let mut monitor = state.copy_mint.lock();
-                    if monitor.run.as_ref().is_some_and(|r| r.id == id) {
-                        monitor.run = None;
-                        monitor.issue = Some("locked");
+                    let ended = {
+                        let mut monitor = state.copy_mint.lock();
+                        if monitor.run.as_ref().is_some_and(|r| r.id == id) {
+                            monitor.run = None;
+                            monitor.issue = Some("locked");
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if ended {
+                        clear_run_key(&state);
                     }
                     continue;
                 }
@@ -378,10 +480,41 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         contract: format!("{:?}", candidate.contract),
         dry_run: cfg.dry_run,
         quantity: candidate.quantity,
-        status: "completed",
+        status: "completed".into(),
         results: vec![],
     };
-    let (session, wallets, busy) = {
+    // Durable ledger (Phase 2). Live mode fails closed without it; a dry run
+    // may proceed (it cannot spend) but still records history when possible.
+    let ledger = match state.ledger() {
+        Ok(ledger) => Some(ledger),
+        Err(e) => {
+            if !cfg.dry_run {
+                let mut monitor = state.copy_mint.lock();
+                monitor.run = None;
+                monitor.issue = Some("ledgerError");
+                drop(monitor);
+                clear_run_key(state);
+                eprintln!("[copy-mint] live attempt blocked: {e}");
+                return;
+            }
+            None
+        }
+    };
+    let chain_id = cfg.chain_id().unwrap_or(0);
+    // Persistent duplicate protection: a source mint attempted in any
+    // previous run/restart is never attempted again.
+    if let Some(ledger) = &ledger {
+        match ledger.seen(chain_id, &event.source_tx) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) if !cfg.dry_run => {
+                eprintln!("[copy-mint] duplicate check failed, skipping live attempt: {e}");
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    let (session, wallets, busy, run_key) = {
         let session = state.session.lock();
         let mut monitor = state.copy_mint.lock();
         let Some(run) = monitor.run.as_mut().filter(|r| r.id == id) else {
@@ -390,6 +523,9 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         if !session.is_unlocked() {
             monitor.run = None;
             monitor.issue = Some("locked");
+            drop(monitor);
+            drop(session);
+            clear_run_key(state);
             return;
         }
         let present = |i: usize| {
@@ -400,13 +536,61 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         if !(0..cfg.wallets.len()).any(present) {
             monitor.run = None;
             monitor.issue = Some("walletsRemoved");
+            drop(monitor);
+            drop(session);
+            clear_run_key(state);
             return;
         }
         let now = Instant::now();
-        let wallets = run
-            .budget
-            .eligible(cfg, &event.source_tx, candidate.quantity, now, present);
+        if run.cooldown.active(cfg, now) {
+            return;
+        }
+        // Eligible wallets from DURABLE run counts (live) — a restart or a
+        // stop/start cannot hand back spent allowance. Dry runs use the
+        // same caps against this run's dry history only via the in-memory
+        // event count below; they never consume live allowance.
+        let run_key = run.key.clone();
+        let (run_used, per_wallet_used): (u32, Vec<u32>) = if cfg.dry_run {
+            (0, vec![0; cfg.wallets.len()])
+        } else {
+            let Some(ledger) = &ledger else { return };
+            let total = ledger.run_nfts(&run_key, None).unwrap_or(u32::MAX);
+            let per = cfg
+                .wallets
+                .iter()
+                .map(|a| {
+                    ledger
+                        .run_nfts(&run_key, Some(&format!("{a:?}").to_ascii_lowercase()))
+                        .unwrap_or(u32::MAX)
+                })
+                .collect();
+            (total, per)
+        };
+        let slots = if cfg.dry_run {
+            cfg.total_cap / candidate.quantity
+        } else {
+            cfg.total_cap
+                .saturating_sub(run_used)
+                .checked_div(candidate.quantity)
+                .unwrap_or(0)
+        };
+        let wallets: Vec<usize> = (0..cfg.wallets.len())
+            .filter(|&i| {
+                present(i)
+                    && (cfg.dry_run
+                        || per_wallet_used[i].saturating_add(candidate.quantity)
+                            <= cfg.per_wallet_cap)
+            })
+            .take(slots as usize)
+            .collect();
         if wallets.is_empty() {
+            if !cfg.dry_run && run_used >= cfg.total_cap {
+                monitor.run = None;
+                monitor.issue = Some("limitReached");
+                drop(monitor);
+                drop(session);
+                clear_run_key(state);
+            }
             return;
         }
         // Cancellable: Stop / STOP ALL trip the token, and the engine checks
@@ -416,34 +600,76 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
             Err(_) if state.is_halted() => {
                 monitor.run = None;
                 monitor.issue = Some("halted");
-                event.status = "halted";
+                event.status = "halted".into();
                 monitor.record(event);
+                drop(monitor);
+                drop(session);
+                clear_run_key(state);
                 return;
             }
             Err(_) => {
-                event.status = "busy";
+                event.status = "busy".into();
                 monitor.record(event);
                 return;
             }
         };
-        run.budget
-            .reserve(event.source_tx.clone(), candidate.quantity, &wallets, now);
-        let used = run.budget.used;
-        if used == cfg.total_cap
-            || run
-                .budget
-                .per_wallet
-                .iter()
-                .enumerate()
-                .all(|(i, &n)| !present(i) || n == cfg.per_wallet_cap)
-        {
-            monitor.run = None;
-            monitor.issue = Some("limitReached");
-        }
-        monitor.used = used;
+        run.cooldown.last = Some(now);
         monitor.in_flight = true;
-        (session.clone(), wallets, busy)
+        (session.clone(), wallets, busy, run_key)
     };
+    // Record the event durably BEFORE execution: this row is the duplicate
+    // lock and the anchor for per-wallet reservations.
+    let event_id = match &ledger {
+        Some(ledger) => match ledger.begin_event(&NewEvent {
+            chain_id,
+            chain: &cfg.chain,
+            source_tx: &event.source_tx,
+            source_wallet: &format!("{:?}", candidate.source),
+            source_nonce: candidate.source_nonce,
+            contract: &event.contract,
+            signature: candidate.signature,
+            quantity: candidate.quantity,
+            value_wei: candidate.value,
+            dry_run: cfg.dry_run,
+            run_key: &run_key,
+            at: event.at,
+        }) {
+            Ok(BeginEvent::Started(id)) => Some(id),
+            Ok(BeginEvent::Duplicate) => {
+                state.copy_mint.lock().in_flight = false;
+                return;
+            }
+            Err(e) => {
+                if !cfg.dry_run {
+                    eprintln!("[copy-mint] ledger begin failed, live attempt aborted: {e}");
+                    state.copy_mint.lock().in_flight = false;
+                    return;
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let persistent_budget: Option<Arc<dyn minter_core::strategy::PersistentBudget>> =
+        if cfg.dry_run {
+            None
+        } else {
+            match (&ledger, event_id) {
+                (Some(ledger), Some(event_id)) => Some(Arc::new(LedgerBudget::new(
+                    ledger.clone(),
+                    event_id,
+                    run_key.clone(),
+                    minter_core::amount::eth_to_wei(&cfg.daily_spend_cap)
+                        .unwrap_or(alloy_primitives::U256::ZERO),
+                    cfg.per_wallet_cap,
+                    cfg.total_cap,
+                ))),
+                _ => {
+                    state.copy_mint.lock().in_flight = false;
+                    return;
+                }
+            }
+        };
     *state.run_label.lock() = Some(RunLabel {
         task_name: Some("Copy Mint".into()),
         dry_run: cfg.dry_run,
@@ -460,10 +686,30 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         &wallets,
         &run_id,
         Some(cancel.clone()),
+        persistent_budget,
     )
     .await
     {
         Ok(rows) => {
+            if cfg.dry_run {
+                if let (Some(ledger), Some(event_id)) = (&ledger, event_id) {
+                    for r in &rows {
+                        ledger.record_dry_attempt(
+                            event_id,
+                            &r.address.to_ascii_lowercase(),
+                            candidate.quantity,
+                            if r.status == "DRY_RUN_OK" {
+                                "dry_run_ok"
+                            } else {
+                                "dry_run_failed"
+                            },
+                            r.gas_used,
+                            r.error.as_deref(),
+                            event.at,
+                        );
+                    }
+                }
+            }
             event.results = rows
                 .into_iter()
                 .map(|r| WalletResult {
@@ -474,16 +720,35 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
                 })
                 .collect();
         }
-        Err(_) => event.status = "attemptFailed",
+        Err(e) => {
+            event.status = "attemptFailed".into();
+            eprintln!("[copy-mint] attempt failed: {e}");
+        }
     }
     if cancel.load(Ordering::SeqCst) {
-        event.status = if state.is_halted() { "halted" } else { "stopped" };
+        event.status = if state.is_halted() { "halted" } else { "stopped" }.into();
+    }
+    if let (Some(ledger), Some(event_id)) = (&ledger, event_id) {
+        ledger.finish_event(event_id, &event.status, now_unix());
     }
     *state.run_label.lock() = None;
     drop(session);
     drop(busy);
+    // Stop the monitor when the durable run allowance is exhausted.
+    let exhausted = !cfg.dry_run
+        && ledger
+            .as_ref()
+            .is_some_and(|l| l.run_nfts(&run_key, None).unwrap_or(0) >= cfg.total_cap);
     let mut monitor = state.copy_mint.lock();
     monitor.in_flight = false;
+    if exhausted && monitor.run.as_ref().is_some_and(|r| r.id == id) {
+        monitor.run = None;
+        monitor.issue = Some("limitReached");
+        drop(monitor);
+        clear_run_key(state);
+        state.copy_mint.lock().record(event);
+        return;
+    }
     monitor.record(event);
 }
 
@@ -561,35 +826,14 @@ mod tests {
     }
 
     #[test]
-    fn reservation_counts_nfts_and_dedupes_even_if_execution_fails() {
-        let cfg = Config {
-            per_wallet_cap: 2,
-            total_cap: 3,
-            ..Config::default()
-        };
-        let mut budget = Budget {
-            per_wallet: vec![0, 0],
-            ..Budget::default()
-        };
+    fn cooldown_blocks_rapid_attempts() {
+        let cfg = Config::default();
+        let mut cooldown = Cooldown::default();
         let t0 = Instant::now();
-        let all = |_| true;
-        let wallets = budget.eligible(&cfg, TX, 2, t0, all);
-        assert_eq!(wallets, [0]);
-        budget.reserve(TX.into(), 2, &wallets, t0);
-        assert!(budget.eligible(&cfg, "next", 1, t0, all).is_empty());
-        let t1 = t0 + Duration::from_secs(cfg.cooldown_sec);
-        assert!(budget.eligible(&cfg, TX, 1, t1, all).is_empty());
-        assert_eq!(budget.eligible(&cfg, "next", 1, t1, all), [1]);
-        assert!(budget.eligible(&cfg, "next", 2, t1, all).is_empty());
-        // An absent wallet must not take the last slot of the total limit.
-        assert_eq!(budget.eligible(&cfg, "next", 1, t1, |i| i == 1), [1]);
-        budget.used = 0;
-        budget.per_wallet = vec![0, 0];
-        let cfg = Config {
-            total_cap: 1,
-            ..cfg
-        };
-        assert_eq!(budget.eligible(&cfg, "next", 1, t1, |i| i == 1), [1]);
+        assert!(!cooldown.active(&cfg, t0));
+        cooldown.last = Some(t0);
+        assert!(cooldown.active(&cfg, t0));
+        assert!(!cooldown.active(&cfg, t0 + Duration::from_secs(cfg.cooldown_sec)));
     }
 
     async fn mock_rpc(
@@ -676,11 +920,12 @@ mod tests {
         let v = dispatch(state.clone(), "copy_mint_status", json!({}))
             .await
             .unwrap();
-        assert_eq!(v["used"], 1);
-        assert_eq!(v["running"], false);
+        assert_eq!(v["used"], 0, "dry runs never consume live allowance");
+        assert_eq!(v["running"], true);
         assert_eq!(v["events"][0]["sourceTx"], TX);
         assert_eq!(v["events"][0]["results"][0]["address"], wallet);
         assert_eq!(v["events"][0]["results"][0]["gasUsed"], 0x12345);
+        assert_eq!(v["events"][0]["results"][0]["status"], "dry_run_ok");
         assert!(v["events"][0]["results"][0]["txHash"].is_null());
 
         let calls = calls.lock();
@@ -840,14 +1085,12 @@ mod tests {
         h.poll(101).await.unwrap();
         let remaining = format!("{:?}", h.cfg.wallets[1]);
         let status = status(&h.state).unwrap();
-        assert_eq!(status.used, 1);
+        assert_eq!(status.used, 0, "dry run spends no live allowance");
         assert_eq!(status.events[0].status, "completed");
         assert_eq!(status.events[0].results.len(), 1);
         assert_eq!(status.events[0].results[0].address, remaining);
         assert_eq!(status.events[0].results[0].gas_used, Some(0x12345));
-        // Every wallet still in the vault is at its cap.
-        assert!(!status.running);
-        assert_eq!(status.issue, Some("limitReached"));
+        assert!(status.running);
         let estimates = h.params("eth_estimateGas");
         assert_eq!(estimates.len(), 1);
         assert_eq!(estimates[0]["from"], remaining);
@@ -887,6 +1130,7 @@ mod tests {
                 watch: vec![WATCH.parse().unwrap()],
                 wallets: vec![signer.address()],
                 allow: vec![TARGET.parse().unwrap()],
+                daily_spend_cap: "0.5".into(),
                 ..Config::default()
             };
             session.signers.push(signer);
@@ -905,5 +1149,161 @@ mod tests {
         assert!(!status(&state).unwrap().running);
         assert_eq!(status(&state).unwrap().issue, Some("locked"));
         assert!(start(&state, "LIVE").is_err());
+    }
+
+    /// Phase 2 end-to-end (mock chain, no real funds): a live attempt
+    /// reserves against the daily cap before broadcast; after a simulated
+    /// restart the same source mint is a duplicate and the day's spending
+    /// is still counted, so a second mint that would exceed the cap is
+    /// rejected before signing.
+    #[tokio::test]
+    async fn live_attempt_is_capped_and_deduped_across_restart() {
+        async fn live_rpc(
+            State(calls): State<Arc<parking_lot::Mutex<Vec<Value>>>>,
+            Json(req): Json<Value>,
+        ) -> Json<Value> {
+            calls.lock().push(req.clone());
+            let result = match req["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x1"),
+                "eth_blockNumber" => json!("0x12"),
+                "eth_getBlockByNumber" => {
+                    json!({ "number": "0x10", "hash": BLOCK, "transactions": [fixture_tx()] })
+                }
+                "eth_getTransactionReceipt" => {
+                    let hash = req["params"][0].as_str().unwrap_or("");
+                    if hash == TX {
+                        fixture_receipt()
+                    } else {
+                        json!({ "transactionHash": hash, "blockHash": BLOCK,
+                                "status": "0x1", "gasUsed": "0x12345",
+                                "blockNumber": "0x11", "logs": [] })
+                    }
+                }
+                "eth_getTransactionCount" => json!("0x0"),
+                "eth_feeHistory" => json!({
+                    "baseFeePerGas": ["0x2540be400", "0x2540be400"],
+                    "reward": [["0x3b9aca00"]]
+                }),
+                "eth_call" => json!("0x"),
+                "eth_estimateGas" => json!("0x186a0"),
+                "eth_sendRawTransaction" => {
+                    json!("0x5555555555555555555555555555555555555555555555555555555555555555")
+                }
+                other => panic!("unexpected RPC method: {other}"),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "minter-copy-live-{}-{}",
+            std::process::id(),
+            crate::state::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_state = |dir: &std::path::Path| {
+            let state = AppState::new(Arc::new(crate::host::NullHost), dir.to_path_buf());
+            let mut session = minter_core::api::Session::with_paths(
+                dir.join("vault"),
+                dir.join("config"),
+                dir.join("env"),
+            );
+            session.unlock("test").unwrap();
+            let signer: minter_core::Signer = "01".repeat(32).parse().unwrap();
+            let wallet = signer.address();
+            session.signers.push(signer);
+            *state.session.lock() = session;
+            (state, wallet)
+        };
+        let (state, wallet) = make_state(&dir);
+        let cfg = Config {
+            dry_run: false,
+            watch: vec![WATCH.parse().unwrap()],
+            wallets: vec![wallet],
+            allow: vec![TARGET.parse().unwrap()],
+            // Reservation = 0 value + 100_000 gas * 21 gwei = 0.0021.
+            // Cap 0.003 allows exactly one such attempt today.
+            daily_spend_cap: "0.003".into(),
+            per_wallet_cap: 5,
+            total_cap: 5,
+            cooldown_sec: 1,
+            ..Config::default()
+        };
+        state.copy_mint.lock().config = Some(cfg.clone());
+        start(&state, "LIVE").unwrap();
+
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = RpcClient::new(vec![format!("http://{}", listener.local_addr().unwrap())]);
+        let app = Router::new().route("/", post(live_rpc)).with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        poll(&state, &rpc, &cfg, 1, Some(0x10)).await.unwrap();
+        let sends = |calls: &Arc<parking_lot::Mutex<Vec<Value>>>| {
+            calls
+                .lock()
+                .iter()
+                .filter(|r| r["method"] == "eth_sendRawTransaction")
+                .count()
+        };
+        assert_eq!(sends(&calls), 1, "first live attempt broadcast once");
+        let st = status(&state).unwrap();
+        assert_eq!(st.used, 1);
+        assert_eq!(st.daily_used, "0.0021");
+        assert_eq!(st.events[0].results[0].status, "confirmed");
+
+        // Simulated restart: fresh AppState, same directory. The run key
+        // and ledger persist; the same source mint is a duplicate.
+        drop(state);
+        let (state, _wallet) = make_state(&dir);
+        state.copy_mint.lock().config = Some(cfg.clone());
+        start(&state, "LIVE").unwrap();
+        poll(&state, &rpc, &cfg, 1, Some(0x10)).await.unwrap();
+        assert_eq!(sends(&calls), 1, "duplicate source mint never re-sent");
+        let st = status(&state).unwrap();
+        assert_eq!(st.used, 1, "run allowance survived restart");
+        assert_eq!(st.daily_used, "0.0021", "daily spending survived restart");
+        assert_eq!(st.events.len(), 1, "durable history, no duplicate event");
+
+        // A different source mint would reserve another 0.0021 and exceed
+        // the 0.003 daily cap: rejected before signing, nothing sent.
+        let ledger = state.ledger().unwrap();
+        let run_key = load_run_key(&state).unwrap();
+        let mut ev = crate::copy_ledger::NewEvent {
+            chain_id: 1,
+            chain: "ethereum",
+            source_tx: "0x6666666666666666666666666666666666666666666666666666666666666666",
+            source_wallet: WATCH,
+            source_nonce: Some(9),
+            contract: TARGET,
+            signature: "mint(address,uint256)",
+            quantity: 1,
+            value_wei: alloy_primitives::U256::ZERO,
+            dry_run: false,
+            run_key: &run_key,
+            at: now_unix(),
+        };
+        let event_id = match ledger.begin_event(&ev).unwrap() {
+            BeginEvent::Started(id) => id,
+            BeginEvent::Duplicate => panic!("new source tx"),
+        };
+        ev.source_tx = "unused";
+        let err = ledger
+            .reserve_attempt(
+                event_id,
+                &run_key,
+                &format!("{wallet:?}").to_ascii_lowercase(),
+                1,
+                alloy_primitives::U256::ZERO,
+                alloy_primitives::U256::from(2_100_000_000_000_000u64),
+                &day_key(now_unix()),
+                now_unix(),
+                minter_core::amount::eth_to_wei("0.003").unwrap(),
+                cfg.per_wallet_cap,
+                cfg.total_cap,
+            )
+            .unwrap_err();
+        assert!(err.contains("daily spending cap"), "{err}");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

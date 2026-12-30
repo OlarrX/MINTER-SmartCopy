@@ -564,6 +564,9 @@ pub struct AppState {
     /// Why/when STOP ALL was engaged (None while armed). Mirrored to
     /// `halt.json` so a restart comes back halted.
     pub halt_info: Mutex<Option<crate::halt::HaltInfo>>,
+    /// Persistent Copy Mint safety ledger (Phase 2), opened lazily beside
+    /// the session config. `Err` is sticky and blocks live Copy Mint.
+    pub copy_ledger: Mutex<Option<Result<Arc<crate::copy_ledger::CopyLedger>, String>>>,
 }
 
 impl AppState {
@@ -577,6 +580,24 @@ impl AppState {
             cancel.store(true, Ordering::SeqCst);
         }
         cancel
+    }
+
+    /// The persistent safety ledger, opened on first use beside the
+    /// session config (so tests with temp config dirs get temp ledgers).
+    pub fn ledger(&self) -> Result<Arc<crate::copy_ledger::CopyLedger>, String> {
+        // Lock order: session is read BEFORE copy_ledger is taken, so this
+        // never inverts with callers holding session -> copy_mint.
+        if let Some(result) = self.copy_ledger.lock().as_ref() {
+            return result.clone();
+        }
+        let path =
+            crate::copy_ledger::path_beside_config(self.session.lock().config_path());
+        let opened = crate::copy_ledger::CopyLedger::open(&path).map(Arc::new);
+        let mut slot = self.copy_ledger.lock();
+        if slot.is_none() {
+            *slot = Some(opened);
+        }
+        slot.as_ref().unwrap().clone()
     }
 
     /// True while emergency STOP ALL is active.
@@ -609,6 +630,7 @@ impl AppState {
             calendar_scan: Arc::new(Mutex::new(CalendarScanState::default())),
             market: crate::market_sync::MarketCtx::new(),
             halt_info: Mutex::new(None),
+            copy_ledger: Mutex::new(None),
         }
     }
 
