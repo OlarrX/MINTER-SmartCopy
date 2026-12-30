@@ -1498,7 +1498,11 @@ function renderCopyMint(state) {
   $("copy-start").disabled = active || copyPending || copyDirty;
   $("copy-stop").disabled = !state.running || copyPending;
   const status = state.issue || (state.inFlight ? "inFlight" : state.running ? "running" : "stopped");
-  $("copy-status").textContent = t("copy." + status) + " · " + state.used + "/" + state.config.totalCap;
+  const daily = state.dailyCap
+    ? " · " + t("copy.dailyUsed") + " " + state.dailyUsed + "/" + state.dailyCap
+    : "";
+  const ledger = state.ledgerError ? " · ⚠ " + state.ledgerError : "";
+  $("copy-status").textContent = t("copy." + status) + " · " + state.used + "/" + state.config.totalCap + daily + ledger;
   $("copy-events").replaceChildren(...state.events.map((event) => {
     const li = document.createElement("li");
     const details = event.results.map((row) =>
@@ -1519,7 +1523,7 @@ function fillCopyMint(config, wallets) {
     .map((address) => new Option(address, address, false, config.wallets.some((w) => w.toLowerCase() === address))));
   for (const [id, value] of Object.entries({
     watch: config.watch.join("\n"), allow: config.allow.join("\n"), deny: config.deny.join("\n"),
-    price: config.maxValue, "wallet-cap": config.perWalletCap, "total-cap": config.totalCap, cooldown: config.cooldownSec
+    price: config.maxValue, "daily-cap": config.dailySpendCap || "", "wallet-cap": config.perWalletCap, "total-cap": config.totalCap, cooldown: config.cooldownSec
   })) $("copy-" + id).value = value;
   $("copy-dry").checked = config.dryRun;
 }
@@ -1581,6 +1585,7 @@ $("copy-form").addEventListener("submit", (event) => {
     watch: addresses("watch"), allow: addresses("allow"), deny: addresses("deny"),
     wallets: Array.from($("copy-wallets").selectedOptions, (o) => o.value),
     maxValue: $("copy-price").value,
+    dailySpendCap: $("copy-daily-cap").value,
     perWalletCap: Number($("copy-wallet-cap").value),
     totalCap: Number($("copy-total-cap").value),
     cooldownSec: Number($("copy-cooldown").value),
