@@ -1595,6 +1595,65 @@ $("copy-start").addEventListener("click", () => {
 $("copy-stop").addEventListener("click", () => copyMintAction("copy_mint_stop"));
 setInterval(refreshCopyMint, 3000);
 
+// ---- Emergency STOP ALL (smart-copy-engine) ------------------------------
+// The backend enforces the halt; this only shows it and sends the commands.
+let haltPending = false;
+function renderHalt(st) {
+  if (!st) return;
+  const btn = $("halt-btn");
+  btn.classList.toggle("engaged", !!st.halted);
+  btn.textContent = t(st.halted ? "halt.engagedButton" : "halt.button");
+  btn.disabled = haltPending || !!st.halted;
+  $("halt-banner").classList.toggle("hidden", !st.halted);
+  if (st.halted) {
+    const parts = [];
+    if (st.at) parts.push(t("halt.since") + " " + new Date(st.at * 1000).toLocaleString());
+    if (st.reason) parts.push(t("halt.reason") + ": " + st.reason);
+    if (st.runInFlight) parts.push(t("halt.finishing"));
+    $("halt-banner-detail").textContent = parts.join(" · ");
+    $("halt-rearm").disabled = haltPending || !!st.runInFlight;
+  }
+}
+async function refreshHalt() {
+  renderHalt(await invokeSafe("halt_status", undefined, { quiet: true }));
+}
+$("halt-btn").addEventListener("click", async () => {
+  const reason = window.prompt(t("halt.confirmEngage"), "");
+  if (reason === null) return;
+  haltPending = true;
+  try {
+    const st = await invoke("halt_engage", { reason });
+    showToast(t("halt.engaged") + (st.actions && st.actions.length ? ": " + st.actions.join("; ") : ""), "warn");
+    if (st.persistError) showToast(st.persistError, "warn");
+    haltPending = false;
+    renderHalt(st);
+    refreshCopyMint();
+  } catch (e) {
+    showToast(e?.message ?? String(e), "warn");
+  } finally {
+    haltPending = false;
+    refreshHalt();
+  }
+});
+$("halt-rearm").addEventListener("click", async () => {
+  const confirm = window.prompt(t("halt.confirmRearm"), "");
+  if (confirm === null) return;
+  haltPending = true;
+  try {
+    const st = await invoke("halt_rearm", { confirm });
+    showToast(t("halt.rearmed"));
+    haltPending = false;
+    renderHalt(st);
+  } catch (e) {
+    showToast(e?.message ?? String(e), "warn");
+  } finally {
+    haltPending = false;
+    refreshHalt();
+  }
+});
+refreshHalt();
+setInterval(refreshHalt, 3000);
+
 const mobileNav = window.matchMedia("(max-width: 900px)");
 function setMobileNav(open) {
   const sidebar = $("main-sidebar");

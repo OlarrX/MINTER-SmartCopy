@@ -164,9 +164,18 @@
               <div class="topbar-tools" aria-hidden="true">
                 <span class="tool-dot" title="Local only"></span>
               </div>
+              <button type="button" id="halt-btn" class="halt-btn" title="Emergency stop: block every new transaction">STOP ALL</button>
               <button type="button" id="lang-chip" class="chip" title="Language / Язык">EN</button>
             </div>
           </header>
+          <div id="halt-banner" class="halt-banner hidden" role="alert">
+            <div class="halt-banner-text">
+              <strong data-i18n="halt.activeTitle">STOP ALL is active</strong>
+              <span id="halt-banner-detail"></span>
+              <small data-i18n="halt.cannotRecall">Transactions already broadcast to the blockchain cannot be cancelled by MINTER.</small>
+            </div>
+            <button type="button" id="halt-rearm" class="halt-rearm" data-i18n="halt.rearm">Re-arm…</button>
+          </div>
 
           <div class="content">
             <!-- HOME -->

@@ -8547,3 +8547,51 @@ input[type="range"].range:disabled {
   --ost-border-soft: rgba(255, 255, 255, 0.06);
   --ost-text: #f2f5fa;
 }
+
+/* ---- Emergency STOP ALL (smart-copy-engine) ---------------------------- */
+.halt-btn {
+  background: var(--red);
+  color: #fff;
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 14px;
+  min-height: 40px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.halt-btn:hover { filter: brightness(1.08); }
+.halt-btn:disabled { opacity: 0.55; cursor: default; }
+.halt-btn.engaged { background: transparent; color: var(--red); outline: 2px solid var(--red); }
+.halt-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin: 0 16px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--red);
+  border-radius: 10px;
+  background: var(--red-dim);
+  color: var(--red);
+}
+.halt-banner.hidden { display: none; }
+.halt-banner-text { display: flex; flex-direction: column; gap: 4px; flex: 1 1 240px; min-width: 0; }
+.halt-banner-text span, .halt-banner-text small { color: inherit; overflow-wrap: anywhere; }
+.halt-banner-text small { opacity: 0.85; }
+.halt-rearm {
+  border: 1px solid var(--red);
+  background: transparent;
+  color: var(--red);
+  border-radius: 8px;
+  padding: 8px 12px;
+  min-height: 40px;
+  font-weight: 700;
+  cursor: pointer;
+}
+@media (max-width: 900px) {
+  .halt-btn { padding: 8px 10px; }
+  .halt-banner { margin: 0 10px 10px; }
+  .halt-rearm { width: 100%; }
+}
