@@ -193,6 +193,7 @@ pub async fn execute(
     candidate: &Candidate,
     wallet_indices: &[usize],
     run_id: &str,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Vec<SweepResultRow>> {
     if !session.is_unlocked() {
         bail!("Vault is locked");
@@ -228,7 +229,7 @@ pub async fn execute(
             caps,
             SimulationPolicy::Required { max_age_ms: 0 },
             intents,
-            None,
+            cancel,
             session.notify_hub(),
         )
         .await?

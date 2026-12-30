@@ -53,7 +53,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "live_confirm_required", "should_warn_no_proxy",
     "no_proxy_warn_message", "os_buy_results",
     "flip_eth_usd", "flip_approval_status",
-    "custom_decode", "thirdweb_inspect", "copy_mint_status",
+    "custom_decode", "thirdweb_inspect", "copy_mint_status", "halt_status",
     "os_collection_info", "os_collection_sales", "os_collection_traits",
     "os_chart_events", "os_collection_dashboard", "os_collection_activity",
     "os_depth_bids",
@@ -177,6 +177,17 @@ pub async fn dispatch(st: Arc<AppState>, cmd: &str, v: Value) -> Result<Value, S
             j!(crate::copy_mint::start(st, confirm.as_deref().unwrap_or_default())?)
         }
         "copy_mint_stop" => j!(crate::copy_mint::stop(st)),
+
+        // ---- emergency STOP ALL (smart-copy-engine) -----------------------
+        "halt_status" => j!(crate::halt::status(st)),
+        "halt_engage" => {
+            let (reason,) = args!(v, { reason: Option<String> });
+            j!(crate::halt::engage(st, reason.as_deref().unwrap_or_default()))
+        }
+        "halt_rearm" => {
+            let (confirm,) = args!(v, { confirm: Option<String> });
+            j!(crate::halt::rearm(st, confirm.as_deref().unwrap_or_default())?)
+        }
 
         // ---- OpenSea keys (Phase 4) ---------------------------------------
         "opensea_keys_status" => j!(cmds::os_keys::opensea_keys_status(st)?),

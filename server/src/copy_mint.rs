@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -183,6 +184,9 @@ pub fn save(state: &AppState, mut cfg: Config) -> Result<Status, String> {
 }
 
 pub fn start(state: &AppState, confirm: &str) -> Result<Status, String> {
+    if state.is_halted() {
+        return Err(crate::halt::HALTED_MESSAGE.into());
+    }
     let session = state.session.lock();
     if !session.is_unlocked() {
         return Err("Unlock the vault first".into());
@@ -235,6 +239,18 @@ pub fn stop(state: &AppState) -> Status {
     monitor.run = None;
     monitor.issue = None;
     monitor.status()
+}
+
+/// STOP ALL: drop the run so no new events are taken. Returns whether a
+/// monitor was actually running. An attempt already in flight sees the
+/// tripped cancel token and stops before its next signature.
+pub fn on_halt(state: &AppState) -> bool {
+    let mut monitor = state.copy_mint.lock();
+    let was_running = monitor.run.take().is_some();
+    if was_running || monitor.in_flight {
+        monitor.issue = Some("halted");
+    }
+    was_running
 }
 
 pub fn on_vault_lock(state: &AppState) {
@@ -393,10 +409,22 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         if wallets.is_empty() {
             return;
         }
-        let Ok(busy) = MintBusyGuard::try_acquire(&state.run_state, &state.run_id) else {
-            event.status = "busy";
-            monitor.record(event);
-            return;
+        // Cancellable: Stop / STOP ALL trip the token, and the engine checks
+        // it before each wallet's signature and broadcast.
+        let busy = match MintBusyGuard::try_acquire_cancellable(&state.run_state, &state.run_id) {
+            Ok(busy) => busy,
+            Err(_) if state.is_halted() => {
+                monitor.run = None;
+                monitor.issue = Some("halted");
+                event.status = "halted";
+                monitor.record(event);
+                return;
+            }
+            Err(_) => {
+                event.status = "busy";
+                monitor.record(event);
+                return;
+            }
         };
         run.budget
             .reserve(event.source_tx.clone(), candidate.quantity, &wallets, now);
@@ -423,7 +451,18 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         ..RunLabel::default()
     });
     let run_id = format!("copy-mint-{}-{}", event.at, busy.run_id());
-    match minter_core::copy_mint::execute(&session, rpc, cfg, &candidate, &wallets, &run_id).await {
+    let cancel = state.arm_mint_cancel(busy.run_id());
+    match minter_core::copy_mint::execute(
+        &session,
+        rpc,
+        cfg,
+        &candidate,
+        &wallets,
+        &run_id,
+        Some(cancel.clone()),
+    )
+    .await
+    {
         Ok(rows) => {
             event.results = rows
                 .into_iter()
@@ -436,6 +475,9 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
                 .collect();
         }
         Err(_) => event.status = "attemptFailed",
+    }
+    if cancel.load(Ordering::SeqCst) {
+        event.status = if state.is_halted() { "halted" } else { "stopped" };
     }
     *state.run_label.lock() = None;
     drop(session);

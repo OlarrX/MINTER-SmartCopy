@@ -27,7 +27,9 @@ pub async fn raw_mint(
     state: &Arc<AppState>,
     input: RawMintInput,
 ) -> Result<Vec<minter_core::SweepResultRow>, String> {
-    let busy = MintBusyGuard::try_acquire(&state.run_state, &state.run_id)?;
+    // Cancellable (smart-copy-engine): Stop / STOP ALL are checked before
+    // each wallet is signed and before each broadcast.
+    let busy = MintBusyGuard::try_acquire_cancellable(&state.run_state, &state.run_id)?;
     let dry_run = input.dry_run.unwrap_or(true);
     let snapshot = MintSnapshotGuard::start(
         state,
@@ -66,8 +68,9 @@ pub async fn raw_mint(
             .as_deref()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|m| *m > 0.0);
+        let cancel = state.arm_mint_cancel(busy.run_id());
         session
-            .raw_mint(
+            .raw_mint_cancellable(
                 &input.chain,
                 &input.contract,
                 &input.function,
@@ -83,6 +86,7 @@ pub async fn raw_mint(
                 input.gas_limit,
                 input.wallet_params.unwrap_or_default(),
                 &reporter,
+                Some(cancel),
             )
             .await
             .map_err(|e| e.to_string())

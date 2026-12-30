@@ -98,6 +98,7 @@ fn raw_config(dry_run: bool) -> minter_core::raw_mint::RawMintConfig {
         flashbots: Default::default(),
         gas_limit: Some(200_000),
         wallet_params: Default::default(),
+        cancel: None,
     }
 }
 
@@ -198,6 +199,51 @@ async fn raw_mint_live_path_reaches_broadcast_and_confirms() {
         results.iter().map(|r| r.status).collect::<Vec<_>>()
     );
     assert!(results.iter().all(|r| r.tx_hash.is_some()));
+}
+
+/// STOP / STOP ALL tripped before the run: Raw Mint (legacy loop) must not
+/// sign or broadcast anything, and every wallet reports CANCELLED.
+#[tokio::test]
+async fn raw_mint_pre_cancelled_never_broadcasts() {
+    let sends: Arc<Mutex<Vec<Bytes>>> = Arc::new(Mutex::new(Vec::new()));
+    let url = spawn_rpc_mock(base_logic(sends.clone())).await;
+    let rpc = RpcClient::new(vec![url]).for_verified_chain(1).await.unwrap();
+    let mut cfg = raw_config(false);
+    cfg.cancel = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let results = minter_core::raw_mint::run_raw_mint(
+        &test_signers(), &rpc, 1, &cfg, &minter_core::progress::NullReporter,
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.status == WalletStatus::Cancelled), "{results:?}");
+    assert!(sends.lock().unwrap().is_empty(), "no broadcast after STOP");
+}
+
+/// STOP tripped while wallet 1 is being broadcast: wallet 1 is already on the
+/// wire (cannot be recalled) but wallet 2 must not be sent.
+#[tokio::test]
+async fn raw_mint_cancel_mid_run_stops_remaining_broadcasts() {
+    let sends: Arc<Mutex<Vec<Bytes>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inner = base_logic(sends.clone());
+    let trip = cancel.clone();
+    let url = spawn_rpc_mock(Arc::new(move |method, req| {
+        if method == "eth_sendRawTransaction" {
+            trip.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        inner(method, req)
+    }))
+    .await;
+    let rpc = RpcClient::new(vec![url]).for_verified_chain(1).await.unwrap();
+    let mut cfg = raw_config(false);
+    cfg.cancel = Some(cancel);
+    let results = minter_core::raw_mint::run_raw_mint(
+        &test_signers(), &rpc, 1, &cfg, &minter_core::progress::NullReporter,
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(sends.lock().unwrap().len(), 1, "only the in-flight wallet was sent");
+    assert_eq!(results[1].status, WalletStatus::Cancelled, "{results:?}");
 }
 
 fn bsc_session(urls: &[String]) -> Session {

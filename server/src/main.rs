@@ -10,6 +10,7 @@ mod commands;
 mod copy_mint;
 mod dto;
 mod files;
+mod halt;
 mod host;
 mod http;
 mod idle;
@@ -279,6 +280,8 @@ async fn run() -> anyhow::Result<()> {
         Arc::new(ServerHost { bus: bus.clone() }),
         uploads.clone(),
     ));
+    // STOP ALL engaged before a restart stays engaged (fail closed).
+    halt::restore(&state);
     idle::spawn_idle_lock_watchdog(state.clone());
     calendar_daemon::spawn(state.clone());
     copy_mint::spawn(state.clone());

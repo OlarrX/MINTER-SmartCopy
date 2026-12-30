@@ -146,7 +146,7 @@ pub fn mint_snapshot(state: &Arc<AppState>, run_id: Option<u64>) -> Option<MintR
 /// reloaded or replaced mid-mint. This is how the page that comes back learns
 /// there is a run to adopt, and which of its task cards owns it.
 pub fn mint_status(state: &Arc<AppState>) -> MintStatus {
-    let st = state.run_state.load(Ordering::SeqCst);
+    let st = crate::state::run_state::slot(state.run_state.load(Ordering::SeqCst));
     let running = st != run_state::IDLE;
     let label = if running {
         state.run_label.lock().clone().unwrap_or_default()
@@ -180,7 +180,7 @@ pub fn cancel_mint(state: &Arc<AppState>, expected_run_id: Option<u64>) -> Resul
     // Single load: "running?" and "cancellable?" are one atomic, so Stop can no
     // longer observe a half-published state and wrongly report a cancellable
     // run as unstoppable.
-    let st = state.run_state.load(Ordering::SeqCst);
+    let st = crate::state::run_state::slot(state.run_state.load(Ordering::SeqCst));
     if st == run_state::IDLE {
         return Ok("No mint running".into());
     }

@@ -33,6 +33,28 @@ pub struct RawMintConfig {
     /// Lowercase `0x` address → full function params for that wallet.
     /// When non-empty, every selected wallet must have an entry (merkle proofs).
     pub wallet_params: HashMap<String, Vec<String>>,
+    /// Stop / STOP ALL token. Checked before each wallet is signed and before
+    /// each broadcast; `None` = not stoppable (legacy callers).
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl RawMintConfig {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+fn cancelled_row(addr: Address, stage: &str) -> MintResult {
+    MintResult {
+        address: addr,
+        tx_hash: None,
+        status: WalletStatus::Cancelled,
+        gas_used: None,
+        block_number: None,
+        error: Some(format!("stopped {stage} (STOP)")),
+    }
 }
 
 /// Normalize a pasted/JSON address map to lowercase `0x…` keys.
@@ -424,6 +446,10 @@ pub async fn run_raw_mint(
 
     for signer in signers {
         let addr = signer.address();
+        if config.cancelled() {
+            prepared.push((addr, None, cancelled_row(addr, "before signing")));
+            continue;
+        }
         crate::rlog!("\nWallet: {}", shorten_address(&addr));
 
         if let Ok(balance) = rpc.balance(&addr).await {
@@ -537,6 +563,10 @@ pub async fn run_raw_mint(
             max_priority_fee,
         };
 
+        if config.cancelled() {
+            prepared.push((addr, None, cancelled_row(addr, "before signing")));
+            continue;
+        }
         let (raw, signed_hash) = match sign_transaction(signer, &tx) {
             Ok((r, h)) => (r, h),
             Err(e) => {
@@ -706,6 +736,10 @@ pub async fn run_raw_mint(
                 });
                 continue;
             }
+            if config.cancelled() {
+                results.push(cancelled_row(addr, "before broadcast"));
+                continue;
+            }
             crate::rprint!("  Sending...");
             let tx_hash = match rpc.race_send(&piece.raw).await {
                 Ok(h) => {
@@ -817,6 +851,12 @@ pub async fn run_raw_mint(
                 .collect();
         }
     };
+    if config.cancelled() {
+        return prepared
+            .into_iter()
+            .map(|(addr, _, _)| cancelled_row(addr, "before broadcast"))
+            .collect();
+    }
     crate::rlog!(
         "Flashbots sendBundle window: current={} pieces={}",
         current,

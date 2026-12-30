@@ -25,6 +25,20 @@ pub mod run_state {
     pub const IDLE: u8 = 0;
     pub const RUNNING: u8 = 1;
     pub const RUNNING_CANCELLABLE: u8 = 2;
+    /// Emergency STOP ALL flag (smart-copy-engine). Lives in the SAME atomic
+    /// as the run slot so "halted?" and "may a new run start?" are decided by
+    /// one `compare_exchange`: a run can never slip in after STOP ALL.
+    /// `MintBusyGuard::drop` clears only the run bits and keeps this one.
+    pub const HALTED: u8 = 0b1000_0000;
+
+    /// The run-slot part of a raw `run_state` value (halt bit masked off).
+    pub fn slot(raw: u8) -> u8 {
+        raw & !HALTED
+    }
+
+    pub fn is_halted(raw: u8) -> bool {
+        raw & HALTED != 0
+    }
 }
 
 /// What occupies the money-path slot. The UI reads it to tell a mint
@@ -171,7 +185,8 @@ impl<'a> MintSnapshotGuard<'a> {
         snapshots.push_back(MintRunSnapshot {
             run_id,
             running: true,
-            cancellable: state.run_state.load(Ordering::SeqCst) == run_state::RUNNING_CANCELLABLE,
+            cancellable: run_state::slot(state.run_state.load(Ordering::SeqCst))
+                == run_state::RUNNING_CANCELLABLE,
             revision: 0,
             label: label.clone(),
             chain,
@@ -301,9 +316,17 @@ impl MintBusyGuard {
         } else {
             run_state::RUNNING
         };
+        // A set HALTED bit makes the current value != IDLE, so the exchange
+        // fails atomically while STOP ALL is active.
         state
             .compare_exchange(run_state::IDLE, want, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| String::from(minter_core::mint_busy_message()))?;
+            .map_err(|current| {
+                if run_state::is_halted(current) {
+                    String::from(crate::halt::HALTED_MESSAGE)
+                } else {
+                    String::from(minter_core::mint_busy_message())
+                }
+            })?;
         // Bump only after winning the slot: the new id marks this run, and any
         // cancel request carrying an older id is stale and must be ignored.
         let run_id = run_id_src.fetch_add(1, Ordering::SeqCst) + 1;
@@ -334,7 +357,8 @@ impl MintBusyGuard {
 
 impl Drop for MintBusyGuard {
     fn drop(&mut self) {
-        self.state.store(run_state::IDLE, Ordering::SeqCst);
+        // Release the run slot but keep a STOP ALL that arrived mid-run.
+        self.state.fetch_and(run_state::HALTED, Ordering::SeqCst);
     }
 }
 
@@ -537,13 +561,27 @@ pub struct AppState {
     /// MARKET page context: SQLite history + the sync daemon's current
     /// books. Shared by MARKET and OS BUY (same collection, §3).
     pub market: crate::market_sync::MarketCtx,
+    /// Why/when STOP ALL was engaged (None while armed). Mirrored to
+    /// `halt.json` so a restart comes back halted.
+    pub halt_info: Mutex<Option<crate::halt::HaltInfo>>,
 }
 
 impl AppState {
     pub fn arm_mint_cancel(&self, run_id: u64) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
-        *self.mint_cancel.lock() = Some((run_id, cancel.clone()));
+        let mut slot = self.mint_cancel.lock();
+        *slot = Some((run_id, cancel.clone()));
+        // STOP ALL sets the halt bit BEFORE taking this lock, so a run that
+        // arms its token after the halt still sees it here.
+        if self.is_halted() {
+            cancel.store(true, Ordering::SeqCst);
+        }
         cancel
+    }
+
+    /// True while emergency STOP ALL is active.
+    pub fn is_halted(&self) -> bool {
+        run_state::is_halted(self.run_state.load(Ordering::SeqCst))
     }
 
     pub fn new(host: Arc<dyn Host>, upload_dir: PathBuf) -> Self {
@@ -570,12 +608,13 @@ impl AppState {
             upload_dir,
             calendar_scan: Arc::new(Mutex::new(CalendarScanState::default())),
             market: crate::market_sync::MarketCtx::new(),
+            halt_info: Mutex::new(None),
         }
     }
 
     /// True while any money path holds the run slot.
     pub fn mint_running(&self) -> bool {
-        self.run_state.load(Ordering::SeqCst) != run_state::IDLE
+        run_state::slot(self.run_state.load(Ordering::SeqCst)) != run_state::IDLE
     }
 
     /// True while the detached calendar WL scan is in flight. The scan runs

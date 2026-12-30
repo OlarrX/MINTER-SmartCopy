@@ -729,6 +729,26 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
             return WalletTxState::RejectedBeforeSign;
         }
 
+        // STOP ALL / Stop: last check before a signature exists.
+        if self.cancelled() {
+            budget.release(&wallet, intent.value, gas_limit, max_fee);
+            self.event(
+                run_id,
+                adapter,
+                strategy,
+                chain_id,
+                Some(wallet),
+                WalletTxState::RejectedBeforeSign,
+                attempt,
+                Some(nonce),
+                None,
+                Some(ErrorKind::Cancelled),
+                "cancelled before signing".into(),
+            );
+            self.record_state(ledger, &wallet, attempt, WalletTxState::RejectedBeforeSign);
+            return WalletTxState::RejectedBeforeSign;
+        }
+
         // Signing.
         let signer = match self.wallets.signer_for(&wallet) {
             Ok(s) => s,
@@ -828,6 +848,28 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                 self.record_state(ledger, &wallet, attempt, WalletTxState::Dropped);
                 return WalletTxState::Dropped;
             }
+        }
+
+        // STOP ALL / Stop: last check before the tx leaves the process. A
+        // signed-but-unsent tx is harmless; once broadcast it cannot be
+        // recalled.
+        if self.cancelled() {
+            budget.release(&wallet, intent.value, gas_limit, max_fee);
+            self.event(
+                run_id,
+                adapter,
+                strategy,
+                chain_id,
+                Some(wallet),
+                WalletTxState::Dropped,
+                attempt,
+                Some(nonce),
+                Some(hash),
+                Some(ErrorKind::Cancelled),
+                "cancelled before broadcast".into(),
+            );
+            self.record_state(ledger, &wallet, attempt, WalletTxState::Dropped);
+            return WalletTxState::Dropped;
         }
 
         // Broadcasting via the existing fanout.

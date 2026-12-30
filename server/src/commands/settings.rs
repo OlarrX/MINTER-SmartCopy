@@ -55,8 +55,6 @@ pub async fn set_execution_engine(
     state: &Arc<AppState>,
     engine: String,
 ) -> Result<serde_json::Value, String> {
-    use std::sync::atomic::Ordering;
-
     let parsed =
         minter_core::strategy::ExecutionEngine::parse(&engine).map_err(|e| e.to_string())?;
     {
@@ -66,7 +64,7 @@ pub async fn set_execution_engine(
         minter_core::strategy::effective_caps(&s.settings.strategy_execution, &Default::default())
             .map_err(|e| format!("strategy caps invalid: {e:#}"))?;
     }
-    if state.run_state.load(Ordering::SeqCst) != crate::state::run_state::IDLE {
+    if state.mint_running() {
         return Err("a run is active — switch the execution engine between runs".into());
     }
     let state = state.clone();

@@ -2115,6 +2115,49 @@ impl Session {
         wallet_params: std::collections::HashMap<String, Vec<String>>,
         reporter: &dyn MintReporter,
     ) -> Result<Vec<SweepResultRow>> {
+        self.raw_mint_cancellable(
+            chain,
+            contract,
+            function,
+            params,
+            value_eth,
+            dry_run,
+            confirm,
+            wallet_addresses,
+            use_flashbots,
+            priority_fee_gwei,
+            max_fee_gwei,
+            gas_multiplier,
+            gas_limit,
+            wallet_params,
+            reporter,
+            None,
+        )
+        .await
+    }
+
+    /// `raw_mint` with a Stop / STOP ALL token: checked before each wallet is
+    /// signed and before each broadcast (legacy loop and strategy engine).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn raw_mint_cancellable(
+        &self,
+        chain: &str,
+        contract: &str,
+        function: &str,
+        params: Vec<String>,
+        value_eth: &str,
+        dry_run: bool,
+        confirm: &str,
+        wallet_addresses: Option<Vec<String>>,
+        use_flashbots: bool,
+        priority_fee_gwei: Option<&str>,
+        max_fee_gwei: Option<&str>,
+        gas_multiplier: Option<f64>,
+        gas_limit: Option<u64>,
+        wallet_params: std::collections::HashMap<String, Vec<String>>,
+        reporter: &dyn MintReporter,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<SweepResultRow>> {
         use crate::progress::MintEvent;
         use crate::types::WalletStatus;
         self.gate_live(dry_run, confirm)?;
@@ -2179,6 +2222,7 @@ impl Session {
             flashbots: self.flashbots_config(),
             gas_limit: gas_limit.filter(|&g| g >= 21_000),
             wallet_params: raw_mint::normalize_wallet_params(wallet_params),
+            cancel,
         };
         // Phase 2.5: strategy engine behind the rollback setting. The intents
         // are built by the SAME per-wallet calldata builder as the legacy
@@ -2260,7 +2304,7 @@ impl Session {
                 strategy,
                 caps,
                 intents,
-                None,
+                config.cancel.clone(),
                 self.notify_hub(),
             )
             .await;
@@ -2274,7 +2318,7 @@ impl Session {
             caps,
             SimulationPolicy::Off,
             intents,
-            None,
+            config.cancel.clone(),
             self.notify_hub(),
         )
         .await
@@ -2318,6 +2362,7 @@ impl Session {
             flashbots: self.flashbots_config(),
             gas_limit: gas_limit.filter(|&g| g >= 21_000),
             wallet_params,
+            cancel: Some(cancel.clone()),
         };
         let intents =
             crate::strategy::wiring::raw_intents(selected, chain_id, &config, "raw-sniper", 1)?;

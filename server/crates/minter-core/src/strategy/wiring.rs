@@ -565,6 +565,10 @@ mod tests {
         signs_observed: Mutex<Vec<Bytes>>,
         send_result: Mutex<Result<(), String>>,
         receipt_result: Mutex<Result<Option<ReceiptInfo>, String>>,
+        /// Test hook: trip this token on the first `eth_call` / broadcast,
+        /// standing in for an operator pressing Stop / STOP ALL mid-run.
+        cancel_on_sim: Mutex<Option<Arc<AtomicBool>>>,
+        cancel_on_send: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl MockTransport {
@@ -579,6 +583,8 @@ mod tests {
                     gas_used: 42_000,
                     block_number: 100,
                 }))),
+                cancel_on_sim: Mutex::new(None),
+                cancel_on_send: Mutex::new(None),
             }
         }
 
@@ -604,6 +610,9 @@ mod tests {
             _value: U256,
             _data: &Bytes,
         ) -> Result<Bytes> {
+            if let Some(c) = self.cancel_on_sim.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             Ok(Bytes::new())
         }
         async fn estimate_gas_exact(
@@ -624,6 +633,9 @@ mod tests {
             _budget: std::time::Duration,
         ) -> Result<SendReport> {
             self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(c) = self.cancel_on_send.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             self.signs_observed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -681,6 +693,67 @@ mod tests {
                 built_at_ms: 0,
             },
         }
+    }
+
+    fn caps_for_tests() -> TxSafetyCaps {
+        TxSafetyCaps::from_decimal(300_000, "50", "5", "1", "0.05", "2", "0.5", 3, 10).unwrap()
+    }
+
+    /// STOP pressed while wallet 1 waits for its receipt: wallet 1 already
+    /// left (cannot be recalled), wallets 2 and 3 must never be broadcast.
+    #[tokio::test]
+    async fn cancel_between_wallets_stops_further_broadcasts() {
+        let signers = [test_signer(10), test_signer(11), test_signer(12)];
+        let transport = MockTransport::ok(8453);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *transport.cancel_on_send.lock().unwrap() = Some(cancel.clone());
+        let intents = signers.iter().map(|s| mock_intent(s.address(), 8453)).collect();
+        let out = run_strategy_transport(
+            &transport,
+            &signers,
+            "t",
+            "test",
+            TxStrategy::Standard,
+            caps_for_tests(),
+            SimulationPolicy::Required { max_age_ms: 0 },
+            intents,
+            Some(cancel),
+            None,
+        )
+        .await
+        .expect("run");
+        assert_eq!(transport.sends(), 1, "only the wallet already in flight was sent");
+        assert_eq!(out.len(), 3);
+        assert!(out[1..].iter().all(|r| r.tx_hash.is_none()
+            && r.status != crate::types::WalletStatus::Confirmed));
+    }
+
+    /// STOP pressed during the first wallet's simulation: the engine must not
+    /// produce a single signature or broadcast (pre-sign check).
+    #[tokio::test]
+    async fn cancel_during_simulation_stops_before_signing() {
+        let signers = [test_signer(13), test_signer(14)];
+        let transport = MockTransport::ok(8453);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *transport.cancel_on_sim.lock().unwrap() = Some(cancel.clone());
+        let intents = signers.iter().map(|s| mock_intent(s.address(), 8453)).collect();
+        let out = run_strategy_transport(
+            &transport,
+            &signers,
+            "t",
+            "test",
+            TxStrategy::Standard,
+            caps_for_tests(),
+            SimulationPolicy::Required { max_age_ms: 0 },
+            intents,
+            Some(cancel),
+            None,
+        )
+        .await
+        .expect("run");
+        assert_eq!(transport.sends(), 0, "no broadcast after STOP");
+        assert!(transport.signs_observed.lock().unwrap().is_empty());
+        assert!(out.iter().all(|r| r.tx_hash.is_none()));
     }
 
     #[tokio::test]
@@ -1049,6 +1122,7 @@ mod tests {
             flashbots: Default::default(),
             gas_limit: None,
             wallet_params: HashMap::new(),
+            cancel: None,
         };
         let intents = raw_intents(std::slice::from_ref(&signer), 8453, &config, "raw", 2).unwrap();
         assert_eq!(intents.len(), 1);
@@ -1094,6 +1168,7 @@ mod tests {
             flashbots: Default::default(),
             gas_limit: None,
             wallet_params,
+            cancel: None,
         };
         assert!(raw_intents(std::slice::from_ref(&signer), 1, &config, "raw", 1).is_err());
     }
