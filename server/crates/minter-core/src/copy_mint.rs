@@ -29,6 +29,39 @@ pub struct Config {
     pub total_cap: u32,
     pub cooldown_sec: u64,
     pub dry_run: bool,
+    /// Phase 4 detection: "poll" (HTTP polling, safest), "newHeads"
+    /// (WebSocket new-block subscription + immediate block fetch) or
+    /// "pending" (WebSocket pending-transaction subscription; only where a
+    /// public mempool genuinely exists — Ethereum/Polygon. Sequencer
+    /// chains like Base/Arbitrum/Optimism have no public pending pool, so
+    /// requesting it there is refused instead of silently pretending).
+    #[serde(default = "default_detection")]
+    pub detection: String,
+    /// Blocks to wait behind the tip before copying a confirmed mint.
+    /// 2 = original safe default; 0 = copy from the latest block (fastest
+    /// on sequencer chains, small reorg risk); ignored for pending mode.
+    #[serde(default = "default_confirmation_depth")]
+    pub confirmation_depth: u64,
+    /// Optional WebSocket endpoint (wss://…). Empty = derive from the
+    /// chain's HTTPS RPC URLs.
+    #[serde(default)]
+    pub ws_url: String,
+}
+
+fn default_detection() -> String {
+    "poll".into()
+}
+
+fn default_confirmation_depth() -> u64 {
+    2
+}
+
+/// Chains with a genuinely public pending-transaction pool where a
+/// `newPendingTransactions` subscription can see other wallets' mints
+/// before inclusion. Everything else (OP-stack/Base, Arbitrum, Monad, …)
+/// is sequencer-ordered: earliest honest detection is newHeads.
+pub fn pending_supported(chain_id: u64) -> bool {
+    matches!(chain_id, 1 | 137)
 }
 
 impl Default for Config {
@@ -45,6 +78,9 @@ impl Default for Config {
             total_cap: 5,
             cooldown_sec: 15,
             dry_run: true,
+            detection: default_detection(),
+            confirmation_depth: default_confirmation_depth(),
+            ws_url: String::new(),
         }
     }
 }
@@ -95,10 +131,37 @@ impl Config {
         {
             bail!("Daily spending cap must be greater than zero (or empty while configuring)");
         }
+        self.detection = self.detection.trim().to_ascii_lowercase();
+        match self.detection.as_str() {
+            "poll" | "newheads" => {}
+            "pending" => {
+                if !pending_supported(self.chain_id()?) {
+                    bail!(
+                        "Pending-transaction detection is not available on this network: \
+                         it has no public mempool (transactions are ordered by a sequencer). \
+                         Use newHeads detection instead."
+                    );
+                }
+            }
+            _ => bail!("Detection must be poll, newHeads or pending"),
+        }
+        if self.confirmation_depth > 12 {
+            bail!("Confirmation depth must be between 0 and 12 blocks");
+        }
+        self.ws_url = self.ws_url.trim().to_string();
+        if !self.ws_url.is_empty()
+            && !(self.ws_url.starts_with("wss://") || self.ws_url.starts_with("ws://"))
+        {
+            bail!("WebSocket URL must start with wss:// (or ws:// for local testing)");
+        }
+        if self.ws_url.len() > 512 {
+            bail!("WebSocket URL is too long");
+        }
         Ok(())
     }
 }
 
+#[derive(Clone)]
 pub struct Candidate {
     pub hash: B256,
     pub contract: Address,
@@ -259,4 +322,48 @@ pub async fn execute(
         .await?
     };
     Ok(rows.into_iter().map(SweepResultRow::from).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_detection_refused_on_sequencer_chains() {
+        let mut cfg = Config {
+            chain: "base".into(),
+            detection: "pending".into(),
+            ..Config::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("no public mempool"), "{err}");
+        cfg.chain = "arbitrum".into();
+        assert!(cfg.validate().is_err());
+        cfg.chain = "ethereum".into();
+        assert!(cfg.validate().is_ok());
+        cfg.chain = "polygon".into();
+        assert!(cfg.validate().is_ok());
+        // newHeads is honest everywhere.
+        cfg.chain = "base".into();
+        cfg.detection = "newHeads".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.detection, "newheads");
+        cfg.detection = "magic".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn depth_and_ws_url_validated() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.confirmation_depth, 2);
+        cfg.confirmation_depth = 0;
+        assert!(cfg.validate().is_ok());
+        cfg.confirmation_depth = 13;
+        assert!(cfg.validate().is_err());
+        cfg.confirmation_depth = 2;
+        cfg.ws_url = "https://example.com".into();
+        assert!(cfg.validate().is_err());
+        cfg.ws_url = "wss://example.com/ws".into();
+        assert!(cfg.validate().is_ok());
+    }
 }

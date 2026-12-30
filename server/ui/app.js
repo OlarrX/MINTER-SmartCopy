@@ -1502,7 +1502,11 @@ function renderCopyMint(state) {
     ? " · " + t("copy.dailyUsed") + " " + state.dailyUsed + "/" + state.dailyCap
     : "";
   const ledger = state.ledgerError ? " · ⚠ " + state.ledgerError : "";
-  $("copy-status").textContent = t("copy." + status) + " · " + state.used + "/" + state.config.totalCap + daily + ledger;
+  const feed = state.config.detection && state.config.detection !== "poll"
+    ? " · " + t("copy.feed") + " " + t(state.wsConnected ? "copy.feedOn" : "copy.feedOff")
+    : "";
+  const block = state.lastBlock != null ? " · " + t("copy.block") + " " + state.lastBlock : "";
+  $("copy-status").textContent = t("copy." + status) + " · " + state.used + "/" + state.config.totalCap + daily + feed + block + ledger;
   $("copy-events").replaceChildren(...state.events.map((event) => {
     const li = document.createElement("li");
     const details = event.results.map((row) =>
@@ -1523,7 +1527,8 @@ function fillCopyMint(config, wallets) {
     .map((address) => new Option(address, address, false, config.wallets.some((w) => w.toLowerCase() === address))));
   for (const [id, value] of Object.entries({
     watch: config.watch.join("\n"), allow: config.allow.join("\n"), deny: config.deny.join("\n"),
-    price: config.maxValue, "daily-cap": config.dailySpendCap || "", "wallet-cap": config.perWalletCap, "total-cap": config.totalCap, cooldown: config.cooldownSec
+    price: config.maxValue, "daily-cap": config.dailySpendCap || "", "wallet-cap": config.perWalletCap, "total-cap": config.totalCap, cooldown: config.cooldownSec,
+    detection: config.detection || "poll", depth: config.confirmationDepth ?? 2, "ws-url": config.wsUrl || ""
   })) $("copy-" + id).value = value;
   $("copy-dry").checked = config.dryRun;
 }
@@ -1589,6 +1594,9 @@ $("copy-form").addEventListener("submit", (event) => {
     perWalletCap: Number($("copy-wallet-cap").value),
     totalCap: Number($("copy-total-cap").value),
     cooldownSec: Number($("copy-cooldown").value),
+    detection: $("copy-detection").value,
+    confirmationDepth: Number($("copy-depth").value),
+    wsUrl: $("copy-ws-url").value.trim(),
     dryRun: $("copy-dry").checked
   } });
 });

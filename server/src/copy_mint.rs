@@ -10,9 +10,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::copy_ledger::{day_key, BeginEvent, LedgerBudget, NewEvent};
-use crate::state::{now_unix, AppState, MintBusyGuard, RunLabel};
+use crate::copy_ws::{derive_ws_urls, spawn_ws, WsEvent, WsHandle};
+use crate::state::{now_unix, now_unix_ms, AppState, MintBusyGuard, RunLabel};
 
-const CONTEXT_DEPTH: u64 = 2;
 const MAX_BLOCKS_PER_POLL: u64 = 8;
 const HISTORY_SIZE: usize = 50;
 
@@ -26,6 +26,19 @@ struct Event {
     quantity: u32,
     status: String,
     results: Vec<WalletResult>,
+    /// Block the source mint was seen in (None for pending detection).
+    #[serde(default)]
+    source_block: Option<u64>,
+    /// When detection fired, for delay visibility in the dashboard.
+    #[serde(default)]
+    detected_at_ms: u64,
+}
+
+/// How a candidate was detected (Phase 4 delay visibility).
+struct AttemptMeta {
+    source_block: Option<u64>,
+    detected_at_ms: u64,
+    pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -60,6 +73,9 @@ struct Run {
     key: String,
     next_block: Option<u64>,
     cooldown: Cooldown,
+    /// Pending hashes already fetched this run (avoid refetch spam; the
+    /// durable duplicate lock is the ledger, this is just a cache).
+    seen_pending: std::collections::HashSet<String>,
 }
 
 #[derive(Default)]
@@ -70,6 +86,8 @@ pub struct Monitor {
     in_flight: bool,
     issue: Option<&'static str>,
     events: VecDeque<Event>,
+    ws_connected: bool,
+    last_block: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -87,6 +105,9 @@ pub struct Status {
     daily_cap: String,
     /// Set when the safety ledger cannot be opened: live mode is blocked.
     ledger_error: Option<String>,
+    /// Phase 4: WebSocket feed state and latest block seen.
+    ws_connected: bool,
+    last_block: Option<u64>,
     events: VecDeque<Event>,
 }
 
@@ -147,6 +168,8 @@ impl Monitor {
             daily_used: "0".into(),
             daily_cap: String::new(),
             ledger_error: None,
+            ws_connected: self.ws_connected,
+            last_block: self.last_block,
             events: self.events.clone(),
         }
     }
@@ -199,6 +222,8 @@ pub fn status(state: &AppState) -> Result<Status, String> {
                             dry_run: e.dry_run,
                             quantity: e.quantity,
                             status: e.status,
+                            source_block: e.source_block,
+                            detected_at_ms: e.detected_at_ms,
                             results: e
                                 .results
                                 .into_iter()
@@ -305,7 +330,10 @@ pub fn start(state: &AppState, confirm: &str) -> Result<Status, String> {
         key,
         next_block: None,
         cooldown: Cooldown::default(),
+        seen_pending: std::collections::HashSet::new(),
     });
+    monitor.ws_connected = false;
+    monitor.last_block = None;
     monitor.issue = Some("starting");
     drop(monitor);
     drop(session);
@@ -317,6 +345,7 @@ pub fn stop(state: &AppState) -> Status {
         let mut monitor = state.copy_mint.lock();
         monitor.run = None;
         monitor.issue = None;
+        monitor.ws_connected = false;
     }
     clear_run_key(state);
     status(state).unwrap_or_else(|_| state.copy_mint.lock().status())
@@ -329,6 +358,7 @@ pub fn on_halt(state: &AppState) -> bool {
     let was_running = {
         let mut monitor = state.copy_mint.lock();
         let was_running = monitor.run.take().is_some();
+        monitor.ws_connected = false;
         if was_running || monitor.in_flight {
             monitor.issue = Some("halted");
         }
@@ -344,6 +374,7 @@ pub fn on_vault_lock(state: &AppState) {
     let was_running = {
         let mut monitor = state.copy_mint.lock();
         let was_running = monitor.run.take().is_some();
+        monitor.ws_connected = false;
         if was_running {
             monitor.issue = Some("locked");
         }
@@ -356,10 +387,25 @@ pub fn on_vault_lock(state: &AppState) {
 
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
+        // HTTP polling is always running: it is the detection method in
+        // "poll" mode and the safety fallback if the WebSocket feed dies.
         let mut timer = tokio::time::interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ws: Option<(u64, WsHandle)> = None;
         loop {
-            timer.tick().await;
+            // Wait for the next poll tick or a WebSocket event.
+            let mut ws_event: Option<WsEvent> = None;
+            match &mut ws {
+                Some((_, handle)) => {
+                    tokio::select! {
+                        _ = timer.tick() => {}
+                        event = handle.rx.recv() => { ws_event = event; }
+                    }
+                }
+                None => {
+                    timer.tick().await;
+                }
+            }
             let snapshot = {
                 let monitor = state.copy_mint.lock();
                 monitor
@@ -369,9 +415,10 @@ pub fn spawn(state: Arc<AppState>) {
                     .map(|(run, cfg)| (run.id, run.next_block, cfg.clone()))
             };
             let Some((id, next, cfg)) = snapshot else {
+                ws = None;
                 continue;
             };
-            let rpc = {
+            let (rpc, urls) = {
                 let session = state.session.lock();
                 if !session.is_unlocked() {
                     let ended = {
@@ -379,6 +426,7 @@ pub fn spawn(state: Arc<AppState>) {
                         if monitor.run.as_ref().is_some_and(|r| r.id == id) {
                             monitor.run = None;
                             monitor.issue = Some("locked");
+                            monitor.ws_connected = false;
                             true
                         } else {
                             false
@@ -387,6 +435,7 @@ pub fn spawn(state: Arc<AppState>) {
                     if ended {
                         clear_run_key(&state);
                     }
+                    ws = None;
                     continue;
                 }
                 let urls = minter_core::api::collect_rpc_urls_for_chain(
@@ -394,8 +443,40 @@ pub fn spawn(state: Arc<AppState>) {
                     Some(&cfg.chain),
                     &[],
                 );
-                crate::state::cached_rpc(&state, &cfg.chain, urls)
+                let rpc = crate::state::cached_rpc(&state, &cfg.chain, urls.clone());
+                (rpc, urls)
             };
+            // (Re)spawn the feed for this run when detection wants one.
+            if cfg.detection != "poll" && ws.as_ref().is_none_or(|(run_id, _)| *run_id != id) {
+                let ws_urls = derive_ws_urls(&cfg.ws_url, &urls);
+                let chain_id = cfg.chain_id().unwrap_or(0);
+                ws = Some((
+                    id,
+                    spawn_ws(ws_urls, chain_id, cfg.detection == "pending"),
+                ));
+            }
+            if cfg.detection == "poll" {
+                ws = None;
+            }
+            match ws_event {
+                Some(WsEvent::Connected) => {
+                    state.copy_mint.lock().ws_connected = true;
+                    continue;
+                }
+                Some(WsEvent::Disconnected) => {
+                    state.copy_mint.lock().ws_connected = false;
+                    // Fall through to a poll so a dead feed never blinds us.
+                }
+                Some(WsEvent::NewHead(number)) => {
+                    state.copy_mint.lock().last_block = Some(number);
+                    // Fall through: poll immediately, cursor dedupes.
+                }
+                Some(WsEvent::PendingTx(hash)) => {
+                    handle_pending(&state, &rpc, &cfg, id, &hash).await;
+                    continue;
+                }
+                None => {}
+            }
             let result = poll(&state, &rpc, &cfg, id, next).await;
             if result == Ok(true) {
                 timer.reset_immediately();
@@ -407,6 +488,56 @@ pub fn spawn(state: Arc<AppState>) {
             }
         }
     });
+}
+
+/// Phase 4 Fast Copy entry point: a pending transaction from a watched
+/// wallet. The source mint is NOT confirmed yet, so the rules are stricter
+/// than the confirmed path: the contract must be allowlisted even in dry
+/// run, and the attempt then goes through the exact same eligibility,
+/// simulation, budget, ledger and STOP ALL checks as a confirmed copy.
+/// If the source transaction is later replaced or reverts, our already
+/// broadcast copies cannot be recalled — that is the inherent Fast Copy
+/// risk, which is why this mode is opt-in per network.
+async fn handle_pending(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, hash: &str) {
+    let detected_at_ms = now_unix_ms();
+    {
+        let mut monitor = state.copy_mint.lock();
+        let Some(run) = monitor.run.as_mut().filter(|r| r.id == id) else {
+            return;
+        };
+        if run.seen_pending.len() > 8192 {
+            run.seen_pending.clear();
+        }
+        if !run.seen_pending.insert(hash.to_ascii_lowercase()) {
+            return;
+        }
+    }
+    let tx = match rpc
+        .call("eth_getTransactionByHash", json!([hash]))
+        .await
+    {
+        Ok(tx) if !tx.is_null() => tx,
+        _ => return,
+    };
+    let Some(candidate) = Candidate::from_transaction(&tx, cfg) else {
+        return;
+    };
+    if !cfg.allow.contains(&candidate.contract) {
+        return;
+    }
+    attempt(
+        state,
+        rpc,
+        cfg,
+        id,
+        candidate,
+        AttemptMeta {
+            source_block: None,
+            detected_at_ms,
+            pending: true,
+        },
+    )
+    .await;
 }
 
 async fn poll(
@@ -422,11 +553,12 @@ async fn poll(
         return Err("chainMismatch");
     }
     let tip = rpc.block_number().await.map_err(|_| "rpcError")?;
+    state.copy_mint.lock().last_block = Some(tip);
     let Some(next) = next else {
         advance(state, id, tip.saturating_add(1));
         return Ok(false);
     };
-    let confirmed = tip.saturating_sub(CONTEXT_DEPTH);
+    let confirmed = tip.saturating_sub(cfg.confirmation_depth);
     let last = confirmed.min(next.saturating_add(MAX_BLOCKS_PER_POLL - 1));
     for number in next..=last {
         if state
@@ -459,7 +591,19 @@ async fn poll(
                 return Err("rpcError");
             }
             if candidate.confirms_mint(&receipt, hash) {
-                attempt(state, rpc, cfg, id, candidate).await;
+                attempt(
+                    state,
+                    rpc,
+                    cfg,
+                    id,
+                    candidate,
+                    AttemptMeta {
+                        source_block: Some(number),
+                        detected_at_ms: now_unix_ms(),
+                        pending: false,
+                    },
+                )
+                .await;
             }
         }
         advance(state, id, number.saturating_add(1));
@@ -473,7 +617,14 @@ fn advance(state: &AppState, id: u64, next: u64) {
     }
 }
 
-async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candidate: Candidate) {
+async fn attempt(
+    state: &AppState,
+    rpc: &RpcClient,
+    cfg: &Config,
+    id: u64,
+    candidate: Candidate,
+    meta: AttemptMeta,
+) {
     let mut event = Event {
         at: now_unix(),
         source_tx: format!("{:?}", candidate.hash),
@@ -482,7 +633,10 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
         quantity: candidate.quantity,
         status: "completed".into(),
         results: vec![],
+        source_block: meta.source_block,
+        detected_at_ms: meta.detected_at_ms,
     };
+    let _ = meta.pending; // recorded via source_block=None + status flow
     // Durable ledger (Phase 2). Live mode fails closed without it; a dry run
     // may proceed (it cannot spend) but still records history when possible.
     let ledger = match state.ledger() {
@@ -512,6 +666,23 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
                 return;
             }
             Err(_) => {}
+        }
+        // Replaced/cancelled source mints keep their nonce under a new
+        // hash; never copy the same watched-wallet nonce twice.
+        if let Some(nonce) = candidate.source_nonce {
+            match ledger.seen_source_nonce(
+                chain_id,
+                &format!("{:?}", candidate.source),
+                nonce,
+            ) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) if !cfg.dry_run => {
+                    eprintln!("[copy-mint] nonce duplicate check failed, skipping: {e}");
+                    return;
+                }
+                Err(_) => {}
+            }
         }
     }
     let (session, wallets, busy, run_key) = {
@@ -633,6 +804,8 @@ async fn attempt(state: &AppState, rpc: &RpcClient, cfg: &Config, id: u64, candi
             dry_run: cfg.dry_run,
             run_key: &run_key,
             at: event.at,
+            source_block: event.source_block,
+            detected_at_ms: event.detected_at_ms,
         }) {
             Ok(BeginEvent::Started(id)) => Some(id),
             Ok(BeginEvent::Duplicate) => {
@@ -1111,6 +1284,64 @@ mod tests {
         assert!(h.params("eth_estimateGas").is_empty());
     }
 
+    /// Phase 4: a pending (unconfirmed) source mint in dry-run mode is
+    /// detected, allowlist-checked and simulated, but nothing is signed
+    /// or sent; a second sighting of the same hash/nonce is deduped.
+    #[tokio::test]
+    async fn pending_detection_dry_runs_and_dedupes() {
+        async fn pending_rpc(
+            State(calls): State<Arc<parking_lot::Mutex<Vec<Value>>>>,
+            Json(req): Json<Value>,
+        ) -> Json<Value> {
+            calls.lock().push(req.clone());
+            let result = match req["method"].as_str().unwrap() {
+                "eth_getTransactionByHash" => {
+                    let mut tx = fixture_tx();
+                    tx["nonce"] = json!("0x5");
+                    tx
+                }
+                "eth_chainId" => json!("0x1"),
+                "eth_getCode" => json!("0x6000"),
+                "eth_estimateGas" => json!("0x12345"),
+                other => panic!("unexpected RPC method: {other}"),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+        }
+        let h = Harness::start("pending", 1).await;
+        // Allowlist the target (pending requires it even in dry run) and
+        // switch detection to pending.
+        let mut cfg = h.cfg.clone();
+        cfg.allow = vec![TARGET.parse().unwrap()];
+        cfg.detection = "pending".into();
+        cfg.cooldown_sec = 1;
+        h.state.copy_mint.lock().config = Some(cfg.clone());
+        // Point the harness RPC at the pending mock instead.
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = RpcClient::new(vec![format!("http://{}", listener.local_addr().unwrap())]);
+        let app = Router::new()
+            .route("/", post(pending_rpc))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        handle_pending(&h.state, &rpc, &cfg, 1, TX).await;
+        let st = status(&h.state).unwrap();
+        assert_eq!(st.events.len(), 1);
+        assert_eq!(st.events[0].status, "completed");
+        assert_eq!(st.events[0].source_block, None, "pending has no block yet");
+        assert!(st.events[0].detected_at_ms > 0);
+        assert_eq!(st.events[0].results[0].status, "dry_run_ok");
+
+        // Same hash again: in-memory dedupe, no second event.
+        handle_pending(&h.state, &rpc, &cfg, 1, TX).await;
+        assert_eq!(status(&h.state).unwrap().events.len(), 1);
+        assert!(!calls
+            .lock()
+            .iter()
+            .any(|r| r["method"] == "eth_sendRawTransaction"));
+        server.abort();
+    }
+
     #[test]
     fn stored_live_config_needs_explicit_rearm_and_vault_lock_stops_it() {
         let dir =
@@ -1281,6 +1512,8 @@ mod tests {
             dry_run: false,
             run_key: &run_key,
             at: now_unix(),
+            source_block: Some(0x10),
+            detected_at_ms: now_unix_ms(),
         };
         let event_id = match ledger.begin_event(&ev).unwrap() {
             BeginEvent::Started(id) => id,

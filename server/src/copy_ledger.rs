@@ -39,7 +39,7 @@ use serde::Serialize;
 use minter_core::strategy::{PersistentBudget, WalletTxState};
 
 pub const FILE_NAME: &str = "safety-ledger.db";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS copy_events (
@@ -119,6 +119,8 @@ pub struct LedgerEvent {
     pub quantity: u32,
     pub status: String,
     pub results: Vec<LedgerAttempt>,
+    pub source_block: Option<u64>,
+    pub detected_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +145,8 @@ pub struct NewEvent<'a> {
     pub dry_run: bool,
     pub run_key: &'a str,
     pub at: u64,
+    pub source_block: Option<u64>,
+    pub detected_at_ms: u64,
 }
 
 pub enum BeginEvent {
@@ -197,6 +201,22 @@ impl CopyLedger {
             if v < 1 {
                 conn.execute_batch(SCHEMA_V1)?;
             }
+            if v < 2 {
+                // Phase 4 delay visibility: where/when detection fired.
+                // ADD COLUMN is not idempotent; guard via table_info so a
+                // partially-migrated file still opens.
+                let mut stmt = conn.prepare("PRAGMA table_info(copy_events)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<_>>()?;
+                drop(stmt);
+                if !cols.iter().any(|c| c == "source_block") {
+                    conn.execute_batch(
+                        "ALTER TABLE copy_events ADD COLUMN source_block INTEGER;
+                         ALTER TABLE copy_events ADD COLUMN detected_at_ms INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+            }
             if v < SCHEMA_VERSION {
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -214,8 +234,9 @@ impl CopyLedger {
             .execute(
                 "INSERT OR IGNORE INTO copy_events
                  (chain_id, chain, source_tx, source_wallet, source_nonce, contract,
-                  signature, quantity, value_wei, dry_run, run_key, status, created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'started',?12)",
+                  signature, quantity, value_wei, dry_run, run_key, status, created_at,
+                  source_block, detected_at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'started',?12,?13,?14)",
                 params![
                     ev.chain_id as i64,
                     ev.chain,
@@ -229,6 +250,8 @@ impl CopyLedger {
                     ev.dry_run as i64,
                     ev.run_key,
                     ev.at as i64,
+                    ev.source_block.map(|b| b as i64),
+                    ev.detected_at_ms as i64,
                 ],
             )
             .map_err(|e| format!("safety ledger write failed: {e}"))?;
@@ -260,6 +283,28 @@ impl CopyLedger {
     }
 
     /// Wei counted against today's cap: every reservation not released.
+    /// Phase 4: has this watched wallet's nonce already been copied on
+    /// this chain (under any hash)? A replaced/cancelled source mint gets
+    /// a new hash but keeps its nonce; copying both would double-spend
+    /// the run/daily allowance on one intention.
+    pub fn seen_source_nonce(
+        &self,
+        chain_id: u64,
+        source_wallet: &str,
+        source_nonce: u64,
+    ) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT 1 FROM copy_events WHERE chain_id=?1 AND source_wallet=?2 AND source_nonce=?3",
+                params![chain_id as i64, source_wallet, source_nonce as i64],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|o| o.is_some())
+            .map_err(|e| format!("safety ledger read failed: {e}"))
+    }
+
     pub fn spent_on(&self, day: &str) -> Result<U256, String> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -467,7 +512,8 @@ impl CopyLedger {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT id, created_at, source_tx, contract, dry_run, quantity, status
+                "SELECT id, created_at, source_tx, contract, dry_run, quantity, status,
+                        source_block, detected_at_ms
                  FROM copy_events ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -483,6 +529,8 @@ impl CopyLedger {
                         quantity: r.get::<_, i64>(5)? as u32,
                         status: r.get(6)?,
                         results: vec![],
+                        source_block: r.get::<_, Option<i64>>(7)?.map(|b| b as u64),
+                        detected_at_ms: r.get::<_, i64>(8)? as u64,
                     },
                 ))
             })
@@ -627,6 +675,8 @@ mod tests {
             dry_run: false,
             run_key,
             at: 1_800_000_000,
+            source_block: Some(123),
+            detected_at_ms: 1_800_000_000_000,
         }
     }
 

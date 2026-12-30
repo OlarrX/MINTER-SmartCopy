@@ -23,6 +23,9 @@ tower-http = { version = "0.6", features = ["set-header", "limit", "trace"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
+# Phase 4: WebSocket subscriptions (newHeads / newPendingTransactions)
+# for faster Copy Mint detection. rustls, consistent with the rest.
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

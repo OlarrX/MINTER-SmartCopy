@@ -9,6 +9,7 @@ mod calendar_daemon;
 mod commands;
 mod copy_ledger;
 mod copy_mint;
+mod copy_ws;
 mod dto;
 mod files;
 mod halt;
