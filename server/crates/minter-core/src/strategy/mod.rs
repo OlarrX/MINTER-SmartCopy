@@ -23,8 +23,8 @@ pub use bundle::{
     run_flashbots, run_flashbots_with_receipt_deadline,
 };
 pub use engine::{
-    NoProbe, NonceCoordinator, OpenProbe, OpenState, RpcTransport, RunOutcome, StrategyEngine,
-    TxTransport, WalletOutcome, WalletSource,
+    NoProbe, NonceCoordinator, OpenProbe, OpenState, PersistentBudget, RpcTransport, RunOutcome,
+    StrategyEngine, TxTransport, WalletOutcome, WalletSource,
 };
 pub use events::{EventBus, LedgerEntry, RunLedger, TxEvent};
 pub use types::{
@@ -34,5 +34,5 @@ pub use types::{
 pub use wiring::{
     ExecutionEngine, RunCapsOverride, StrategyExecutionSettings, dry_run_intents, effective_caps,
     opensea_intent, raw_intents, raw_wallet_calldata, run_strategy_flashbots, run_strategy_rpc,
-    wallet_outcome_to_mint_result,
+    run_strategy_rpc_with_budget, wallet_outcome_to_mint_result,
 };

@@ -32,6 +32,9 @@ anyhow = "1"
 # Local market history (minter.db next to the binary). `bundled` keeps us
 # free of a system libsqlite3 — same philosophy as rustls over OpenSSL.
 rusqlite = { version = "0.41", features = ["bundled"] }
+# Address/U256 types for the persistent safety ledger (already in the tree
+# via minter-core; declared here so server code can name them).
+alloy-primitives = "1"
 
 # UI is embedded at compile time from the desktop crate — no copy, no drift.
 include_dir = "0.7"

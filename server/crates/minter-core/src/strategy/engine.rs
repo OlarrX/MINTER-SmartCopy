@@ -212,6 +212,38 @@ pub trait OpenProbe: Send + Sync {
 /// error, so a `Probe` open condition fails fast instead of silently passing.
 pub struct NoProbe;
 
+/// Durable (persistent) budget hook — Phase 2 of smart-copy-engine.
+///
+/// The engine calls this at the exact moments money becomes committed:
+/// `reserve` right after the in-memory budget reservation and BEFORE any
+/// signature exists (a rejection here means the wallet is not signed),
+/// `broadcast` once an RPC accepted the raw tx, `settle` when a receipt (or
+/// its absence) decides the outcome, and `release` only when the attempt
+/// provably never left this process. Implementations must be fail-closed:
+/// if the durable store cannot record a reservation, `reserve` must return
+/// `Err` so nothing is signed against an unrecorded budget.
+pub trait PersistentBudget: Send + Sync {
+    /// Reserve `value + fee_upper` for this wallet attempt. `quantity` is the
+    /// NFT count the intent would mint. Returning `Err` rejects the wallet
+    /// before signing with the message shown to the operator.
+    fn reserve(
+        &self,
+        wallet: &Address,
+        quantity: u32,
+        value: U256,
+        fee_upper: U256,
+    ) -> Result<(), String>;
+    /// The signed tx was accepted by an RPC. Record hash/nonce.
+    fn broadcast(&self, wallet: &Address, hash: B256, nonce: u64);
+    /// Final known state for a broadcast (or possibly-broadcast) attempt:
+    /// confirmed success/revert, dropped, replaced or unknown. The reserved
+    /// money stays counted; only the outcome is recorded.
+    fn settle(&self, wallet: &Address, state: WalletTxState, gas_used: Option<u64>);
+    /// The attempt never left the process (rejected/cancelled before
+    /// broadcast): the reservation may be returned.
+    fn release(&self, wallet: &Address);
+}
+
 impl OpenProbe for NoProbe {
     async fn probe_open(&self, _id: &str) -> Result<OpenState> {
         bail!("no open probe configured for this run");
@@ -304,6 +336,7 @@ pub struct StrategyEngine<'a, T: TxTransport, P: OpenProbe = NoProbe> {
     wallets: &'a dyn WalletSource,
     events: EventBus,
     cancel: Option<Arc<AtomicBool>>,
+    persistent_budget: Option<Arc<dyn PersistentBudget>>,
     /// Wall-clock seam (unix ms); monotonic waits always use tokio time.
     wall_now_ms: Box<dyn Fn() -> u64 + Send + Sync>,
     /// Receipt wait deadline per broadcast attempt (test seam).
@@ -318,6 +351,7 @@ impl<'a, T: TxTransport> StrategyEngine<'a, T, NoProbe> {
             wallets,
             events: EventBus::default(),
             cancel: None,
+            persistent_budget: None,
             wall_now_ms: Box::new(now_unix_ms),
             receipt_deadline_sec: RECEIPT_DEADLINE_SEC,
         }
@@ -331,6 +365,7 @@ impl<'a, T: TxTransport> StrategyEngine<'a, T, NoProbe> {
             wallets: self.wallets,
             events: self.events,
             cancel: self.cancel,
+            persistent_budget: self.persistent_budget,
             wall_now_ms: self.wall_now_ms,
             receipt_deadline_sec: self.receipt_deadline_sec,
         }
@@ -348,6 +383,13 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         self
     }
 
+    /// Attach the durable budget ledger (Phase 2). Without it the engine
+    /// behaves exactly as before (in-memory per-run caps only).
+    pub fn with_persistent_budget(mut self, budget: Option<Arc<dyn PersistentBudget>>) -> Self {
+        self.persistent_budget = budget;
+        self
+    }
+
     /// Test seam for the wall clock.
     pub fn with_wall_now_fn(mut self, f: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
         self.wall_now_ms = Box::new(f);
@@ -359,6 +401,12 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
     pub fn with_receipt_deadline_sec(mut self, sec: u64) -> Self {
         self.receipt_deadline_sec = sec;
         self
+    }
+
+    fn pb_release(&self, wallet: &Address) {
+        if let Some(pb) = &self.persistent_budget {
+            pb.release(wallet);
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -729,9 +777,36 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
             return WalletTxState::RejectedBeforeSign;
         }
 
+        // Durable reservation (Phase 2): recorded before any signature
+        // exists, so a crash/restart cannot reset the daily limit. A refusal
+        // (limit reached, ledger unavailable) rejects before signing.
+        if let Some(pb) = &self.persistent_budget {
+            let fee_upper =
+                super::budget::fee_upper_bound(gas_limit, max_fee).unwrap_or(U256::MAX);
+            if let Err(msg) = pb.reserve(&wallet, intent.quantity, intent.value, fee_upper) {
+                budget.release(&wallet, intent.value, gas_limit, max_fee);
+                self.event(
+                    run_id,
+                    adapter,
+                    strategy,
+                    chain_id,
+                    Some(wallet),
+                    WalletTxState::RejectedBeforeSign,
+                    attempt,
+                    Some(nonce),
+                    None,
+                    Some(ErrorKind::TerminalWallet),
+                    msg,
+                );
+                self.record_state(ledger, &wallet, attempt, WalletTxState::RejectedBeforeSign);
+                return WalletTxState::RejectedBeforeSign;
+            }
+        }
+
         // STOP ALL / Stop: last check before a signature exists.
         if self.cancelled() {
             budget.release(&wallet, intent.value, gas_limit, max_fee);
+            self.pb_release(&wallet);
             self.event(
                 run_id,
                 adapter,
@@ -754,6 +829,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
             Ok(s) => s,
             Err(e) => {
                 budget.release(&wallet, intent.value, gas_limit, max_fee);
+                self.pb_release(&wallet);
                 self.event(
                     run_id,
                     adapter,
@@ -785,6 +861,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
             Ok(s) => s,
             Err(e) => {
                 budget.release(&wallet, intent.value, gas_limit, max_fee);
+                self.pb_release(&wallet);
                 self.event(
                     run_id,
                     adapter,
@@ -832,6 +909,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
             if let Err(e) = self.monotonic_sleep_until(fire_at_unix).await {
                 // Cancelled while armed: the tx never left the process.
                 budget.release(&wallet, intent.value, gas_limit, max_fee);
+                self.pb_release(&wallet);
                 self.event(
                     run_id,
                     adapter,
@@ -855,6 +933,7 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         // recalled.
         if self.cancelled() {
             budget.release(&wallet, intent.value, gas_limit, max_fee);
+            self.pb_release(&wallet);
             self.event(
                 run_id,
                 adapter,
@@ -875,6 +954,9 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
         // Broadcasting via the existing fanout.
         match self.transport.send_raw_until(&raw, SEND_WAVE_BUDGET).await {
             Ok(report) => {
+                if let Some(pb) = &self.persistent_budget {
+                    pb.broadcast(&wallet, hash, nonce);
+                }
                 let mut outcomes = vec![format!("winner {}", report.winner)];
                 outcomes.extend(report.losers.iter().cloned());
                 ledger.record(LedgerEntry {
@@ -901,17 +983,22 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                     format!("broadcast via {}", report.winner),
                 );
                 if confirm == Confirm::WaitReceipt {
-                    self.confirm_hashes(
-                        run_id,
-                        adapter,
-                        strategy,
-                        chain_id,
-                        &wallet,
-                        attempt,
-                        &[hash],
-                        ledger,
-                    )
-                    .await
+                    let state = self
+                        .confirm_hashes(
+                            run_id,
+                            adapter,
+                            strategy,
+                            chain_id,
+                            &wallet,
+                            attempt,
+                            &[hash],
+                            ledger,
+                        )
+                        .await;
+                    if let Some(pb) = &self.persistent_budget {
+                        pb.settle(&wallet, state, None);
+                    }
+                    state
                 } else {
                     // Spam: receipts are polled between attempts and fully
                     // reconciled after the wallet's loop ends — a pending
@@ -939,6 +1026,12 @@ impl<'a, T: TxTransport, P: OpenProbe> StrategyEngine<'a, T, P> {
                     Some(kind),
                     crate::safe_truncate(&e.to_string(), 200).to_string(),
                 );
+                // The signed tx may still reach the chain via another node:
+                // record the outcome, keep the money counted (no release).
+                if let Some(pb) = &self.persistent_budget {
+                    pb.broadcast(&wallet, hash, nonce);
+                    pb.settle(&wallet, state, None);
+                }
                 self.record_state(ledger, &wallet, attempt, state);
                 state
             }

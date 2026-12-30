@@ -2916,6 +2916,7 @@ dependencies = [
 name = "minter-server"
 version = "0.4.4"
 dependencies = [
+ "alloy-primitives",
  "anyhow",
  "axum",
  "flate2",

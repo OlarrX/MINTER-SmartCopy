@@ -19,6 +19,12 @@ pub struct Config {
     pub allow: Vec<Address>,
     pub deny: Vec<Address>,
     pub max_value: String,
+    /// Persistent daily spending cap for live Copy Mint, in the chain's
+    /// native currency (mint value + worst-case gas fee). Empty = not set:
+    /// live mode then refuses to start (fail closed, Phase 2). Dry runs do
+    /// not spend and do not need it.
+    #[serde(default)]
+    pub daily_spend_cap: String,
     pub per_wallet_cap: u32,
     pub total_cap: u32,
     pub cooldown_sec: u64,
@@ -34,6 +40,7 @@ impl Default for Config {
             allow: vec![],
             deny: vec![],
             max_value: "0".into(),
+            daily_spend_cap: String::new(),
             per_wallet_cap: 1,
             total_cap: 5,
             cooldown_sec: 15,
@@ -79,6 +86,15 @@ impl Config {
             bail!("Invalid maximum call value");
         }
         crate::amount::eth_to_wei(&self.max_value)?;
+        self.daily_spend_cap = self.daily_spend_cap.trim().to_string();
+        if self.daily_spend_cap.len() > 80 {
+            bail!("Invalid daily spending cap");
+        }
+        if !self.daily_spend_cap.is_empty()
+            && crate::amount::eth_to_wei(&self.daily_spend_cap)?.is_zero()
+        {
+            bail!("Daily spending cap must be greater than zero (or empty while configuring)");
+        }
         Ok(())
     }
 }
@@ -86,9 +102,11 @@ impl Config {
 pub struct Candidate {
     pub hash: B256,
     pub contract: Address,
-    source: Address,
+    pub source: Address,
+    pub source_nonce: Option<u64>,
     input: Bytes,
-    value: U256,
+    pub value: U256,
+    pub signature: &'static str,
     pub quantity: u32,
     recipient_arg: bool,
 }
@@ -146,8 +164,12 @@ impl Candidate {
             hash: field(tx, "hash")?.parse().ok()?,
             contract,
             source,
+            source_nonce: field(tx, "nonce")
+                .and_then(|n| n.strip_prefix("0x"))
+                .and_then(|n| u64::from_str_radix(n, 16).ok()),
             input,
             value,
+            signature,
             quantity,
             recipient_arg,
         })
@@ -194,6 +216,7 @@ pub async fn execute(
     wallet_indices: &[usize],
     run_id: &str,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    persistent_budget: Option<std::sync::Arc<dyn crate::strategy::PersistentBudget>>,
 ) -> Result<Vec<SweepResultRow>> {
     if !session.is_unlocked() {
         bail!("Vault is locked");
@@ -220,7 +243,7 @@ pub async fn execute(
     } else {
         let mut caps = session.settings.strategy_execution.base_caps()?;
         caps.max_attempts_per_wallet = 1;
-        strategy::run_strategy_rpc(
+        strategy::run_strategy_rpc_with_budget(
             rpc,
             &signers,
             run_id,
@@ -231,6 +254,7 @@ pub async fn execute(
             intents,
             cancel,
             session.notify_hub(),
+            persistent_budget,
         )
         .await?
     };

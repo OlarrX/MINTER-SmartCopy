@@ -454,6 +454,44 @@ pub async fn run_strategy_rpc(
     .await
 }
 
+/// Like [`run_strategy_rpc`], plus the durable budget ledger hook (Phase 2).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_strategy_rpc_with_budget(
+    rpc: &RpcClient,
+    signers: &[Signer],
+    run_id: &str,
+    adapter: &str,
+    strategy: TxStrategy,
+    caps: TxSafetyCaps,
+    sim_policy: SimulationPolicy,
+    intents: Vec<TxIntent>,
+    cancel: Option<Arc<AtomicBool>>,
+    notify: Option<Arc<crate::notify::NotifyHub>>,
+    persistent_budget: Option<Arc<dyn crate::strategy::engine::PersistentBudget>>,
+) -> Result<Vec<MintResult>> {
+    let transport = RpcTransport::new(rpc);
+    let events = EventBus::default();
+    let logger = spawn_event_logger(&events, run_id);
+    if let Some(hub) = &notify {
+        hub.attach(&events);
+    }
+    let wallets = SignerSource::new(signers);
+    let outcome = StrategyEngine::new(&transport, &wallets)
+        .with_events(events.clone())
+        .with_cancel(cancel)
+        .with_persistent_budget(persistent_budget)
+        .run(run_id, adapter, strategy, caps, sim_policy, intents)
+        .await;
+    drop(events);
+    let _ = logger.await;
+    let outcome = outcome?;
+    Ok(outcome
+        .wallets
+        .iter()
+        .map(wallet_outcome_to_mint_result)
+        .collect())
+}
+
 /// Transport-generic engine run (unit-test seam over mock transports).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_strategy_transport<T: crate::strategy::engine::TxTransport>(
@@ -697,6 +735,104 @@ mod tests {
 
     fn caps_for_tests() -> TxSafetyCaps {
         TxSafetyCaps::from_decimal(300_000, "50", "5", "1", "0.05", "2", "0.5", 3, 10).unwrap()
+    }
+
+    /// Recording durable-budget hook for Phase 2 engine tests.
+    #[derive(Default)]
+    struct RecordingBudget {
+        calls: Mutex<Vec<String>>,
+        reject: Mutex<Option<String>>,
+    }
+    impl crate::strategy::engine::PersistentBudget for RecordingBudget {
+        fn reserve(&self, wallet: &Address, quantity: u32, value: U256, fee: U256) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("reserve {wallet:?} q{quantity} v{value} f{fee}"));
+            match self.reject.lock().unwrap().clone() {
+                Some(msg) => Err(msg),
+                None => Ok(()),
+            }
+        }
+        fn broadcast(&self, wallet: &Address, _hash: B256, nonce: u64) {
+            self.calls.lock().unwrap().push(format!("broadcast {wallet:?} n{nonce}"));
+        }
+        fn settle(&self, wallet: &Address, state: WalletTxState, _gas: Option<u64>) {
+            self.calls.lock().unwrap().push(format!("settle {wallet:?} {state:?}"));
+        }
+        fn release(&self, wallet: &Address) {
+            self.calls.lock().unwrap().push(format!("release {wallet:?}"));
+        }
+    }
+
+    async fn run_with_budget(
+        transport: &MockTransport,
+        signers: &[Signer],
+        budget: Arc<RecordingBudget>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Vec<MintResult> {
+        let wallets = SignerSource::new(signers);
+        let intents = signers.iter().map(|s| mock_intent(s.address(), 8453)).collect();
+        let outcome = StrategyEngine::new(transport, &wallets)
+            .with_cancel(cancel)
+            .with_persistent_budget(Some(budget))
+            .run("t", "test", TxStrategy::Standard, caps_for_tests(),
+                 SimulationPolicy::Required { max_age_ms: 0 }, intents)
+            .await
+            .expect("run");
+        outcome.wallets.iter().map(wallet_outcome_to_mint_result).collect()
+    }
+
+    /// Phase 2: reservation is recorded before broadcast, outcome settled
+    /// after the receipt, nothing released.
+    #[tokio::test]
+    async fn persistent_budget_reserves_before_broadcast_and_settles() {
+        let signers = [test_signer(20), test_signer(21)];
+        let transport = MockTransport::ok(8453);
+        let budget = Arc::new(RecordingBudget::default());
+        let out = run_with_budget(&transport, &signers, budget.clone(), None).await;
+        assert_eq!(transport.sends(), 2);
+        assert!(out.iter().all(|r| r.status == crate::types::WalletStatus::Confirmed));
+        let calls = budget.calls.lock().unwrap();
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert!(calls[0].starts_with("reserve"), "{calls:?}");
+        assert!(calls[1].starts_with("broadcast"), "{calls:?}");
+        assert!(calls[2].starts_with("settle") && calls[2].contains("ConfirmedSuccess"), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("release")), "{calls:?}");
+    }
+
+    /// Phase 2: a durable-limit refusal rejects before signing — no
+    /// signature, no broadcast.
+    #[tokio::test]
+    async fn persistent_budget_rejection_never_signs() {
+        let signers = [test_signer(22)];
+        let transport = MockTransport::ok(8453);
+        let budget = Arc::new(RecordingBudget::default());
+        *budget.reject.lock().unwrap() = Some("daily spending cap reached".into());
+        let out = run_with_budget(&transport, &signers, budget.clone(), None).await;
+        assert_eq!(transport.sends(), 0);
+        assert!(transport.signs_observed.lock().unwrap().is_empty());
+        assert_eq!(out[0].status, crate::types::WalletStatus::Failed);
+        let calls = budget.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("reserve"));
+    }
+
+    /// Phase 2: STOP lands during wallet 1's simulation. The wallet may
+    /// still be reserved (reservation precedes the pre-sign cancel check),
+    /// but it must then be RELEASED and never signed or broadcast — the
+    /// durable cap is not consumed by a transaction that never existed.
+    #[tokio::test]
+    async fn persistent_budget_cancel_releases_reservation_never_signs() {
+        let signers = [test_signer(23), test_signer(24)];
+        let transport = MockTransport::ok(8453);
+        let budget = Arc::new(RecordingBudget::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        *transport.cancel_on_sim.lock().unwrap() = Some(cancel.clone());
+        let out = run_with_budget(&transport, &signers, budget.clone(), Some(cancel)).await;
+        assert_eq!(transport.sends(), 0);
+        assert!(out.iter().all(|r| r.tx_hash.is_none()));
+        let calls = budget.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].starts_with("reserve"), "{calls:?}");
+        assert!(calls[1].starts_with("release"), "{calls:?}");
     }
 
     /// STOP pressed while wallet 1 waits for its receipt: wallet 1 already
