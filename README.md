@@ -1,5 +1,14 @@
 # MINTER
 
+> **MINTER-SmartCopy edition.** This is a complete, standalone, enhanced
+> edition of MINTER by [Anda4ka](https://github.com/Anda4ka/MINTER),
+> containing the entire original project plus the Smart Copy
+> enhancements (STOP ALL emergency halt, persistent safety ledger with
+> daily spending cap, concurrent wallet execution; faster detection and
+> Smart Copy Rules in progress). See [`SMARTCOPY.md`](SMARTCOPY.md) for
+> what was added, the roadmap and the safety rules. The original
+> documentation follows unchanged.
+
 OpenSea drop minter. Two editions, one codebase family — both free, no license keys, no telemetry.
 
 | Edition | What it is | Where |
