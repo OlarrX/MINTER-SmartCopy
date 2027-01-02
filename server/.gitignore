@@ -28,3 +28,9 @@ licenses.json
 minter-license.env
 /handoff/
 /target-community/
+
+# SmartCopy runtime/test artifacts (never commit)
+copy_mint_run.json
+safety-ledger.db
+safety-ledger.db-*
+halt.json
