@@ -27,9 +27,10 @@ fast as each chain honestly allows.
 Priority: a reliable, safe and genuinely fast Copy Mint system — not
 simply adding features to the dashboard.
 
-## Status (2026-12-30)
+## Status (2027-01-02)
 
-All six planned phases are implemented, tested and committed on `main`:
+All six planned phases plus Phase 7a/7b are implemented, tested and
+committed on `main` (not yet deployed):
 
 - **Phase 0** — development setup on a separate branch from `ee529fb`.
 - **Phase 1 — STOP ALL** (`cd8e8bc`, `4ed551d`): genuine global emergency
@@ -72,6 +73,35 @@ All six planned phases are implemented, tested and committed on `main`:
   server + 23 + 7, 1 pre-existing ignored), Node UI tests 20/20, live
   server smoke test (profiles, pending-on-Base refusal, STOP ALL /
   REARM, approval guards) with no real wallets or funds.
+- **Phase 7a — Filtered Fast Copy feed** (`06910d1`): new per-profile
+  setting `pendingFilter` = `auto` (default) | `alchemy` | `off`. With
+  pending detection, the WebSocket subscribes to
+  `alchemy_pendingTransactions` with a `fromAddress` filter of the
+  enabled watched wallets, so the provider pushes only those wallets'
+  full pending transactions and the monitor no longer calls
+  `eth_getTransactionByHash` for every mempool transaction (roughly
+  0.75–1.1 million calls a day on Ethereum). `auto` falls back to the
+  original unfiltered `newPendingTransactions` feed if the provider
+  refuses the method; `alchemy` never falls back (status shows
+  "unsupported" and HTTP polling keeps working); `off` keeps the
+  original behaviour. The dashboard shows which feed is active
+  (`pendingFeed`: filtered / unfiltered / unsupported). The feed is
+  respawned whenever detection, filter or the enabled watch set changes.
+- **Phase 7b — RPC usage meter** (`b227630`): each profile counts its
+  detection RPC traffic (HTTP calls by method, WebSocket requests and
+  every pushed notification) and estimates compute units (CU) with a
+  small Alchemy-style table (`eth_blockNumber` 10, block/tx/receipt
+  fetches 20, `eth_call` 26, `eth_sendRawTransaction` 40, `eth_chainId`
+  0, default 20, 40 per notification). Status exposes `rpcUsage`
+  (calls/CU today, last hour, projected month, by method); the
+  dashboard shows "RPC today: N calls · ~X CU · month ≈ Y". Today's
+  totals are saved in the safety ledger (schema v3, table `rpc_usage`)
+  so a restart does not zero the day; reset at UTC midnight. Optional
+  `rpcBudgetCuPerDay`: when today's estimate reaches it, that profile's
+  watching pauses with the issue "daily RPC budget reached"; it never
+  resumes by itself and Start is refused until the budget is raised or
+  the UTC day rolls over. Pausing never affects anything already
+  broadcast.
 
 Known limitations, honestly stated:
 
@@ -87,6 +117,20 @@ Known limitations, honestly stated:
   surprise.
 - Cooldown timing is in-memory only; all money/NFT/duplicate limits
   are durable.
+- The filtered pending feed uses an Alchemy-specific method. Other
+  providers (Infura, QuickNode, Chainstack, public nodes) get the
+  unfiltered feed in `auto` mode, which is much more expensive. The
+  provider's filter is only a cost optimisation: every pushed
+  transaction is still re-checked locally (sender must be an enabled
+  watched wallet, allowlist, simulation, ledger, STOP ALL, hash and
+  nonce duplicate checks).
+- RPC CU figures are estimates from a static table, not the provider's
+  bill; providers price differently (Alchemy CU, Infura credits,
+  QuickNode API credits, Chainstack request units). Call counts are
+  exact for what the monitor sends. Calls made inside a copy attempt
+  (simulation, gas estimate, broadcast) are not metered; they only
+  happen when a mint is copied. HTTP retries/hedged requests to extra
+  endpoints may be billed as more than one call.
 - Not yet deployed to a VPS and never run with real funds. Next steps
   are deployment, dry-run measurement against real RPC/WebSocket
   providers, then burner-wallet live tests with tiny caps.
@@ -112,7 +156,8 @@ Known limitations, honestly stated:
   - `server/crates/minter-core/` — core engine (strategy, Copy Mint,
     Raw Mint, autodetect, vault, RPC).
   - `server/src/` — server binary, HTTP dispatch, Copy Mint monitor,
-    STOP ALL (`halt.rs`), safety ledger (`copy_ledger.rs`).
+    STOP ALL (`halt.rs`), safety ledger (`copy_ledger.rs`), WebSocket
+    feeds (`copy_ws.rs`), RPC usage meter (`rpc_meter.rs`).
   - `server/ui/` — dashboard (HTML/JS/CSS).
 - `README.md` — original project readme (build/run instructions).
 
