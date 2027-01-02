@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::copy_ledger::{day_key, BeginEvent, LedgerBudget, NewEvent};
-use crate::copy_ws::{derive_ws_urls, spawn_ws_tagged, WsEvent, WsHandle};
+use crate::copy_ws::{derive_ws_urls, spawn_ws_tagged_spec, FeedSpec, WsEvent, WsHandle};
 use crate::state::{now_unix, now_unix_ms, AppState, MintBusyGuard, RunLabel};
 
 const MAX_BLOCKS_PER_POLL: u64 = 8;
@@ -125,6 +125,9 @@ struct Profile {
     ws_connected: bool,
     last_block: Option<u64>,
     pending_approval: Option<PendingApproval>,
+    /// Phase 7a: which pending feed the provider gave us ("filtered",
+    /// "unfiltered", "unsupported"); None until a pending feed connects.
+    pending_feed: Option<&'static str>,
 }
 
 impl Profile {
@@ -188,6 +191,8 @@ pub struct ProfileStatus {
     daily_cap: String,
     ws_connected: bool,
     last_block: Option<u64>,
+    /// Phase 7a: "filtered" | "unfiltered" | "unsupported" | null.
+    pending_feed: Option<&'static str>,
     pending_approval: Option<ApprovalView>,
     events: VecDeque<Event>,
 }
@@ -330,6 +335,7 @@ pub fn status(state: &AppState) -> Result<Status, String> {
                 daily_used: "0".into(),
                 ws_connected: profile.ws_connected,
                 last_block: profile.last_block,
+                pending_feed: profile.pending_feed,
                 pending_approval: profile.approval_view(),
                 events: profile.events.clone(),
             });
@@ -550,6 +556,7 @@ pub fn start(state: &AppState, index: usize, confirm: &str) -> Result<Status, St
     profile.issue = Some("starting");
     profile.ws_connected = false;
     profile.last_block = None;
+    profile.pending_feed = None;
     profile.pending_approval = None;
     drop(monitor);
     drop(session);
@@ -564,6 +571,7 @@ fn end_run(state: &AppState, index: usize, issue: Option<&'static str>) {
         };
         let was_running = profile.run.take().is_some();
         profile.ws_connected = false;
+        profile.pending_feed = None;
         profile.pending_approval = None;
         if was_running || issue.is_some() {
             profile.issue = issue;
@@ -731,7 +739,9 @@ pub fn spawn(state: Arc<AppState>) {
         let mut timer = tokio::time::interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<(usize, WsEvent)>(512);
-        let mut feeds: HashMap<usize, (u64, WsHandle)> = HashMap::new();
+        // Keyed by profile index; a feed is respawned when its run or its
+        // subscription spec (detection, filter, enabled watch set) changes.
+        let mut feeds: HashMap<usize, (u64, FeedSpec, WsHandle)> = HashMap::new();
         loop {
             let mut ws_event: Option<(usize, WsEvent)> = None;
             tokio::select! {
@@ -754,10 +764,13 @@ pub fn spawn(state: Arc<AppState>) {
                     .collect()
             };
             // Drop feeds for profiles no longer running / polling.
-            feeds.retain(|index, (run_id, _)| {
-                snapshot
-                    .iter()
-                    .any(|(i, id, _, cfg)| i == index && id == run_id && cfg.detection != "poll")
+            feeds.retain(|index, (run_id, spec, _)| {
+                snapshot.iter().any(|(i, id, _, cfg)| {
+                    i == index
+                        && id == run_id
+                        && cfg.detection != "poll"
+                        && feed_spec(cfg) == *spec
+                })
             });
             // Approval expiry sweep.
             {
@@ -804,15 +817,11 @@ pub fn spawn(state: Arc<AppState>) {
                 };
                 match event {
                     WsEvent::Connected => {
-                        if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
-                            p.ws_connected = true;
-                        }
+                        note_feed(&state, index, &event);
                         continue;
                     }
                     WsEvent::Disconnected => {
-                        if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
-                            p.ws_connected = false;
-                        }
+                        note_feed(&state, index, &event);
                         // Fall through to polling below.
                     }
                     WsEvent::NewHead(number) => {
@@ -835,8 +844,34 @@ pub fn spawn(state: Arc<AppState>) {
                     }
                     WsEvent::PendingTx(hash) => {
                         if let Some((rpc, _)) = rpc_for(&cfg) {
-                            handle_pending(&state, &rpc, &cfg, index, run_id, &hash).await;
+                            handle_pending(
+                                &state,
+                                &rpc,
+                                &cfg,
+                                index,
+                                run_id,
+                                PendingInput::Hash(&hash),
+                            )
+                            .await;
                         }
+                        continue;
+                    }
+                    WsEvent::PendingFull(tx) => {
+                        if let Some((rpc, _)) = rpc_for(&cfg) {
+                            handle_pending(
+                                &state,
+                                &rpc,
+                                &cfg,
+                                index,
+                                run_id,
+                                PendingInput::Full(&tx),
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    WsEvent::PendingFeed(_) => {
+                        note_feed(&state, index, &event);
                         continue;
                     }
                 }
@@ -848,23 +883,20 @@ pub fn spawn(state: Arc<AppState>) {
                     continue;
                 };
                 if cfg.detection != "poll"
-                    && feeds.get(index).is_none_or(|(id, _)| id != run_id)
+                    && feeds.get(index).is_none_or(|(id, _, _)| id != run_id)
                 {
                     let ws_urls = derive_ws_urls(&cfg.ws_url, &urls);
                     let chain_id = cfg.chain_id().unwrap_or(0);
-                    feeds.insert(
+                    let spec = feed_spec(cfg);
+                    let handle = spawn_ws_tagged_spec(
+                        ws_urls,
+                        chain_id,
+                        spec.clone(),
                         *index,
-                        (
-                            *run_id,
-                            spawn_ws_tagged(
-                                ws_urls,
-                                chain_id,
-                                cfg.detection == "pending",
-                                *index,
-                                ws_tx.clone(),
-                            ),
-                        ),
+                        ws_tx.clone(),
+                        None,
                     );
+                    feeds.insert(*index, (*run_id, spec, handle));
                 }
                 let result = poll(&state, &rpc, cfg, *index, *run_id, *next).await;
                 if result == Ok(true) {
@@ -896,9 +928,16 @@ async fn handle_pending(
     cfg: &Config,
     index: usize,
     id: u64,
-    hash: &str,
+    input: PendingInput<'_>,
 ) {
     let detected_at_ms = now_unix_ms();
+    let hash: &str = match &input {
+        PendingInput::Hash(hash) => hash,
+        PendingInput::Full(tx) => match tx.get("hash").and_then(|h| h.as_str()) {
+            Some(hash) => hash,
+            None => return,
+        },
+    };
     {
         let mut monitor = state.copy_mint.lock();
         let Some(profile) = monitor.profiles.get_mut(index) else {
@@ -914,11 +953,23 @@ async fn handle_pending(
             return;
         }
     }
-    let tx = match rpc.call("eth_getTransactionByHash", json!([hash])).await {
-        Ok(tx) if !tx.is_null() => tx,
-        _ => return,
+    // Filtered feed (Phase 7a): the provider already pushed the full
+    // transaction, so there is no per-hash fetch. Unfiltered feed: fetch it.
+    let fetched;
+    let tx: &serde_json::Value = match input {
+        PendingInput::Full(tx) => tx,
+        PendingInput::Hash(_) => {
+            fetched = match rpc.call("eth_getTransactionByHash", json!([hash])).await {
+                Ok(tx) if !tx.is_null() => tx,
+                _ => return,
+            };
+            &fetched
+        }
     };
-    let Some(candidate) = Candidate::from_transaction(&tx, cfg) else {
+    // Authoritative local check, identical for both feeds: the sender must
+    // be an ENABLED watched wallet (a provider-side filter is never
+    // trusted on its own), plus every other candidate rule.
+    let Some(candidate) = Candidate::from_transaction(tx, cfg) else {
         return;
     };
     if !cfg.allow.contains(&candidate.contract) {
@@ -939,6 +990,32 @@ async fn handle_pending(
         false,
     )
     .await;
+}
+
+/// Record feed state changes (connection, which pending feed) for status.
+fn note_feed(state: &AppState, index: usize, event: &WsEvent) {
+    let mut monitor = state.copy_mint.lock();
+    let Some(p) = monitor.profiles.get_mut(index) else {
+        return;
+    };
+    match event {
+        WsEvent::Connected => p.ws_connected = true,
+        WsEvent::Disconnected => p.ws_connected = false,
+        WsEvent::PendingFeed(kind) => p.pending_feed = Some(kind),
+        _ => {}
+    }
+}
+
+/// What a pending feed delivered: a bare hash (unfiltered feed; fetched
+/// via `eth_getTransactionByHash`) or a full object (filtered feed).
+enum PendingInput<'a> {
+    Hash(&'a str),
+    Full(&'a serde_json::Value),
+}
+
+/// The WebSocket subscription a profile needs right now.
+fn feed_spec(cfg: &Config) -> FeedSpec {
+    FeedSpec::from_config(&cfg.detection, &cfg.pending_filter, cfg.enabled_watch_hex())
 }
 
 async fn poll(
@@ -1773,7 +1850,7 @@ mod tests {
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        handle_pending(&h.state, &rpc, &cfg, 0, 1, TX).await;
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Hash(TX)).await;
         let st = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
         assert_eq!(st.events.len(), 1);
         assert_eq!(st.events[0].status, "completed");
@@ -1782,12 +1859,189 @@ mod tests {
         assert_eq!(st.events[0].results[0].status, "dry_run_ok");
 
         // Same hash again: in-memory dedupe, no second event.
-        handle_pending(&h.state, &rpc, &cfg, 0, 1, TX).await;
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Hash(TX)).await;
         assert_eq!(status(&h.state).unwrap().profiles[0].events.len(), 1);
         assert!(!calls
             .lock()
             .iter()
             .any(|r| r["method"] == "eth_sendRawTransaction"));
+        server.abort();
+    }
+
+    /// Simulation-only mock for pending tests; records every request so
+    /// tests can prove which methods were (not) called.
+    async fn sim_rpc(
+        State(calls): State<Arc<parking_lot::Mutex<Vec<Value>>>>,
+        Json(req): Json<Value>,
+    ) -> Json<Value> {
+        calls.lock().push(req.clone());
+        let result = match req["method"].as_str().unwrap() {
+            "eth_getTransactionByHash" => {
+                let mut tx = fixture_tx();
+                tx["nonce"] = json!("0x5");
+                tx
+            }
+            "eth_chainId" => json!("0x1"),
+            "eth_getCode" => json!("0x6000"),
+            "eth_estimateGas" => json!("0x12345"),
+            other => panic!("unexpected RPC method: {other}"),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+    }
+
+    async fn sim_server() -> (
+        RpcClient,
+        Arc<parking_lot::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = RpcClient::new(vec![format!("http://{}", listener.local_addr().unwrap())]);
+        let app = Router::new()
+            .route("/", post(sim_rpc))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (rpc, calls, server)
+    }
+
+    fn pending_cfg(h: &Harness, filter: &str) -> Config {
+        let mut cfg = h.cfg.clone();
+        cfg.allow = vec![TARGET.parse().unwrap()];
+        cfg.detection = "pending".into();
+        cfg.pending_filter = filter.into();
+        cfg.cooldown_sec = 1;
+        cfg.validate().unwrap();
+        h.state.copy_mint.lock().profiles[0].config = Some(cfg.clone());
+        cfg
+    }
+
+    /// Phase 7a: a full transaction pushed by the filtered feed is copied
+    /// (dry run) WITHOUT any eth_getTransactionByHash call, and still goes
+    /// through simulation; nothing is signed or sent.
+    #[tokio::test]
+    async fn filtered_full_tx_dry_runs_without_fetching_by_hash() {
+        let h = Harness::start("filtered", 1).await;
+        let cfg = pending_cfg(&h, "auto");
+        let (rpc, calls, server) = sim_server().await;
+        let mut tx = fixture_tx();
+        tx["nonce"] = json!("0x5");
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Full(&tx)).await;
+        let st = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
+        assert_eq!(st.events.len(), 1);
+        assert_eq!(st.events[0].source_tx, TX);
+        assert_eq!(st.events[0].source_block, None);
+        assert_eq!(st.events[0].results[0].status, "dry_run_ok");
+        {
+            let calls = calls.lock();
+            assert!(!calls.iter().any(|r| r["method"] == "eth_getTransactionByHash"));
+            assert!(calls.iter().any(|r| r["method"] == "eth_estimateGas"));
+            assert!(!calls.iter().any(|r| r["method"] == "eth_sendRawTransaction"));
+        }
+        // Same object again (provider resend): deduped, no new event.
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Full(&tx)).await;
+        assert_eq!(status(&h.state).unwrap().profiles[0].events.len(), 1);
+        server.abort();
+    }
+
+    /// Phase 7a: the provider filter is never trusted on its own. A
+    /// misbehaving provider pushing a transaction from a non-watched (or
+    /// disabled) sender is rejected by the local check, and a pushed
+    /// object without a hash is ignored.
+    #[tokio::test]
+    async fn filtered_tx_from_unwatched_sender_is_rejected_locally() {
+        let h = Harness::start("filtered-untrusted", 1).await;
+        let mut cfg = pending_cfg(&h, "alchemy");
+        let (rpc, calls, server) = sim_server().await;
+        let mut stranger = fixture_tx();
+        stranger["from"] = json!("0x9999999999999999999999999999999999999999");
+        stranger["hash"] = json!(format!("0x{:064x}", 0xabcu64));
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Full(&stranger)).await;
+        let mut no_hash = fixture_tx();
+        no_hash.as_object_mut().unwrap().remove("hash");
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Full(&no_hash)).await;
+        // Watched but DISABLED sender: rejected too.
+        cfg.watch_meta = vec![minter_core::copy_mint::WatchMeta {
+            address: WATCH.parse().unwrap(),
+            label: "off".into(),
+            enabled: false,
+        }];
+        cfg.validate().unwrap();
+        handle_pending(&h.state, &rpc, &cfg, 0, 1, PendingInput::Full(&fixture_tx())).await;
+        assert!(status(&h.state).unwrap().profiles[0].events.is_empty());
+        assert!(calls.lock().is_empty(), "rejected before any RPC call");
+        server.abort();
+    }
+
+    /// Phase 7a: against a standard node (no Alchemy method), "auto" falls
+    /// back to the unfiltered feed, the profile status says "unfiltered",
+    /// and the hash path (fetch by hash) still copies the mint.
+    #[tokio::test]
+    async fn auto_filter_fallback_is_visible_in_status_and_still_copies() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let h = Harness::start("filtered-fallback", 1).await;
+        let cfg = pending_cfg(&h, "auto");
+        // Standard node: refuses alchemy_pendingTransactions.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let id = v["id"].clone();
+                let out = match (v["method"].as_str(), v["params"][0].as_str()) {
+                    (Some("eth_chainId"), _) => vec![json!({"jsonrpc":"2.0","id":id,"result":"0x1"})],
+                    (Some("eth_subscribe"), Some("alchemy_pendingTransactions")) => vec![json!({
+                        "jsonrpc":"2.0","id":id,
+                        "error":{"code":-32601,"message":"method not found"}})],
+                    (Some("eth_subscribe"), Some("newPendingTransactions")) => vec![
+                        json!({"jsonrpc":"2.0","id":id,"result":"0xs"}),
+                        json!({"jsonrpc":"2.0","method":"eth_subscription",
+                               "params":{"subscription":"0xs","result":TX}}),
+                    ],
+                    _ => vec![],
+                };
+                for m in out {
+                    ws.send(Message::Text(m.to_string().into())).await.unwrap();
+                }
+            }
+        });
+        let (shared_tx, mut shared_rx) = tokio::sync::mpsc::channel(16);
+        let _feed = spawn_ws_tagged_spec(
+            vec![format!("ws://{addr}")],
+            1,
+            feed_spec(&cfg),
+            0,
+            shared_tx,
+            None,
+        );
+        let (rpc, calls, server) = sim_server().await;
+        // Drive the same handling the monitor loop does.
+        for _ in 0..3 {
+            let (index, event) =
+                tokio::time::timeout(Duration::from_secs(5), shared_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match &event {
+                WsEvent::PendingTx(hash) => {
+                    handle_pending(&h.state, &rpc, &cfg, index, 1, PendingInput::Hash(hash)).await
+                }
+                other => note_feed(&h.state, index, other),
+            }
+        }
+        let st = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
+        assert_eq!(st.pending_feed, Some("unfiltered"));
+        assert!(st.ws_connected);
+        assert_eq!(st.events.len(), 1);
+        assert_eq!(st.events[0].results[0].status, "dry_run_ok");
+        assert!(calls
+            .lock()
+            .iter()
+            .any(|r| r["method"] == "eth_getTransactionByHash"));
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["pendingFeed"], "unfiltered");
         server.abort();
     }
 

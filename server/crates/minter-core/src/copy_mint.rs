@@ -99,6 +99,14 @@ pub struct Config {
     /// approve in the dashboard (with expiry) instead of auto-executing.
     #[serde(default)]
     pub manual_approval: bool,
+    /// Phase 7a Fast Copy feed filter: "auto" (default) asks the provider
+    /// to push only watched wallets' pending transactions via Alchemy's
+    /// `alchemy_pendingTransactions` and falls back to the unfiltered
+    /// `newPendingTransactions` feed if the provider refuses; "alchemy"
+    /// requires the filtered feed (no fallback); "off" always uses the
+    /// original unfiltered feed. Only meaningful with detection "pending".
+    #[serde(default = "default_pending_filter")]
+    pub pending_filter: String,
 }
 
 fn default_detection() -> String {
@@ -107,6 +115,10 @@ fn default_detection() -> String {
 
 fn default_confirmation_depth() -> u64 {
     2
+}
+
+fn default_pending_filter() -> String {
+    "auto".into()
 }
 
 /// Chains with a genuinely public pending-transaction pool where a
@@ -142,6 +154,7 @@ impl Default for Config {
             max_event_spend: String::new(),
             max_wallets_per_event: 0,
             manual_approval: false,
+            pending_filter: default_pending_filter(),
         }
     }
 }
@@ -206,6 +219,13 @@ impl Config {
             }
             _ => bail!("Detection must be poll, newHeads or pending"),
         }
+        self.pending_filter = self.pending_filter.trim().to_ascii_lowercase();
+        if self.pending_filter.is_empty() {
+            self.pending_filter = default_pending_filter();
+        }
+        if !matches!(self.pending_filter.as_str(), "auto" | "alchemy" | "off") {
+            bail!("Pending filter must be auto, alchemy or off");
+        }
         if self.confirmation_depth > 12 {
             bail!("Confirmation depth must be between 0 and 12 blocks");
         }
@@ -260,6 +280,17 @@ impl Config {
 
     pub fn enabled_watch_count(&self) -> usize {
         self.watch.iter().filter(|a| self.watch_enabled(a)).count()
+    }
+
+    /// Enabled watched wallets as lowercase hex, sorted (the watch list is
+    /// kept sorted by `validate`). Used for provider-side pending filters;
+    /// the local `Candidate::from_transaction` check stays authoritative.
+    pub fn enabled_watch_hex(&self) -> Vec<String> {
+        self.watch
+            .iter()
+            .filter(|a| self.watch_enabled(a))
+            .map(|a| format!("{a:?}").to_ascii_lowercase())
+            .collect()
     }
 }
 
@@ -519,5 +550,39 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.ws_url = "wss://example.com/ws".into();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn pending_filter_validated_and_defaults_to_auto() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.pending_filter, "auto");
+        cfg.pending_filter = " Alchemy ".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.pending_filter, "alchemy");
+        cfg.pending_filter = "".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.pending_filter, "auto");
+        cfg.pending_filter = "infura".into();
+        assert!(cfg.validate().is_err());
+        // Legacy files without the field load as "auto".
+        let legacy: Config = serde_json::from_str(r#"{"chain":"ethereum"}"#).unwrap();
+        assert_eq!(legacy.pending_filter, "auto");
+        let mut cfg = Config {
+            watch: vec![
+                "0x00000000000000000000000000000000000000aa".parse().unwrap(),
+                "0x00000000000000000000000000000000000000bb".parse().unwrap(),
+            ],
+            watch_meta: vec![WatchMeta {
+                address: "0x00000000000000000000000000000000000000bb".parse().unwrap(),
+                label: String::new(),
+                enabled: false,
+            }],
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.enabled_watch_hex(),
+            vec!["0x00000000000000000000000000000000000000aa".to_string()]
+        );
     }
 }

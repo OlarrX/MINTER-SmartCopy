@@ -1532,8 +1532,11 @@ function renderCopyMint(state) {
   const feed = profile.config.detection && profile.config.detection !== "poll"
     ? " · " + t("copy.feed") + " " + t(profile.wsConnected ? "copy.feedOn" : "copy.feedOff")
     : "";
+  const pendingFeed = profile.config.detection === "pending" && profile.pendingFeed
+    ? " · " + t("copy.pendingFeed." + profile.pendingFeed)
+    : "";
   const block = profile.lastBlock != null ? " · " + t("copy.block") + " " + profile.lastBlock : "";
-  $("copy-status").textContent = t("copy." + status) + " · " + profile.used + "/" + profile.config.totalCap + daily + feed + block + ledger;
+  $("copy-status").textContent = t("copy." + status) + " · " + profile.used + "/" + profile.config.totalCap + daily + feed + pendingFeed + block + ledger;
   const approval = profile.pendingApproval;
   $("copy-approval").classList.toggle("hidden", !approval);
   if (approval) {
@@ -1578,6 +1581,7 @@ function fillCopyMint(config, wallets) {
     price: config.maxValue, "daily-cap": config.dailySpendCap || "", "wallet-cap": config.perWalletCap,
     "total-cap": config.totalCap, cooldown: config.cooldownSec,
     detection: config.detection || "poll", depth: config.confirmationDepth ?? 2, "ws-url": config.wsUrl || "",
+    "pending-filter": config.pendingFilter || "auto",
     "max-price-nft": config.maxPricePerNft || "", "max-gas-fee": config.maxGasFee || "",
     "max-event-spend": config.maxEventSpend || "", "max-wallets-event": config.maxWalletsPerEvent || 0,
     mode: copyModeOf(config)
@@ -1687,6 +1691,7 @@ $("copy-form").addEventListener("submit", (event) => {
     detection,
     confirmationDepth: Number($("copy-depth").value),
     wsUrl: $("copy-ws-url").value.trim(),
+    pendingFilter: $("copy-pending-filter").value,
     maxPricePerNft: $("copy-max-price-nft").value.trim(),
     maxGasFee: $("copy-max-gas-fee").value.trim(),
     maxEventSpend: $("copy-max-event-spend").value.trim(),
