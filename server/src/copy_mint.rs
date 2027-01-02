@@ -19,7 +19,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::copy_ledger::{day_key, BeginEvent, LedgerBudget, NewEvent};
-use crate::copy_ws::{derive_ws_urls, spawn_ws_tagged_spec, FeedSpec, WsEvent, WsHandle};
+use crate::copy_ws::{derive_ws_urls, spawn_ws_tagged_spec, FeedMeter, FeedSpec, WsEvent, WsHandle};
+use crate::rpc_meter::{parse_budget, RpcMeter, RpcUsage};
 use crate::state::{now_unix, now_unix_ms, AppState, MintBusyGuard, RunLabel};
 
 const MAX_BLOCKS_PER_POLL: u64 = 8;
@@ -128,6 +129,8 @@ struct Profile {
     /// Phase 7a: which pending feed the provider gave us ("filtered",
     /// "unfiltered", "unsupported"); None until a pending feed connects.
     pending_feed: Option<&'static str>,
+    /// Phase 7b: RPC usage of this profile's detection.
+    meter: Arc<RpcMeter>,
 }
 
 impl Profile {
@@ -193,6 +196,8 @@ pub struct ProfileStatus {
     last_block: Option<u64>,
     /// Phase 7a: "filtered" | "unfiltered" | "unsupported" | null.
     pending_feed: Option<&'static str>,
+    /// Phase 7b: estimated RPC usage (calls exact, CU estimated).
+    rpc_usage: RpcUsage,
     pending_approval: Option<ApprovalView>,
     events: VecDeque<Event>,
 }
@@ -336,6 +341,7 @@ pub fn status(state: &AppState) -> Result<Status, String> {
                 ws_connected: profile.ws_connected,
                 last_block: profile.last_block,
                 pending_feed: profile.pending_feed,
+                rpc_usage: profile.meter.snapshot(),
                 pending_approval: profile.approval_view(),
                 events: profile.events.clone(),
             });
@@ -475,6 +481,23 @@ pub fn start(state: &AppState, index: usize, confirm: &str) -> Result<Status, St
     // copy_ledger, never copy_ledger while holding copy_mint).
     let ledger_ready = state.ledger();
     let persisted_keys = load_run_keys(state);
+    // Phase 7b: restore today's RPC usage before the budget check (ledger
+    // read with no monitor/session lock held).
+    if let Ok(ledger) = &ledger_ready {
+        let pre = {
+            let path = config_path(state);
+            let mut monitor = state.copy_mint.lock();
+            let _ = monitor.ensure_loaded(path);
+            monitor.profiles.get(index).and_then(|p| {
+                p.config
+                    .as_ref()
+                    .map(|c| (p.meter.clone(), c.profile_id.clone()))
+            })
+        };
+        if let Some((meter, profile_id)) = pre {
+            seed_meter(ledger, &meter, &profile_id);
+        }
+    }
     let session = state.session.lock();
     if !session.is_unlocked() {
         return Err("Unlock the vault first".into());
@@ -518,6 +541,15 @@ pub fn start(state: &AppState, index: usize, confirm: &str) -> Result<Status, St
     if !cfg.dry_run {
         // Fail closed: no durable ledger, no live spending.
         ledger_ready?;
+    }
+    if let Some(budget) = parse_budget(&cfg.rpc_budget_cu_per_day) {
+        if profile.meter.cu_today() >= budget {
+            return Err(
+                "Today's RPC budget for this profile is used up (estimated compute units). \
+                 Raise the RPC budget or wait for UTC midnight."
+                    .into(),
+            );
+        }
     }
     if !cfg.dry_run && !minter_core::live_confirm_word_ok(confirm) {
         return Err("copy.liveConfirmRequired".into());
@@ -742,11 +774,17 @@ pub fn spawn(state: Arc<AppState>) {
         // Keyed by profile index; a feed is respawned when its run or its
         // subscription spec (detection, filter, enabled watch set) changes.
         let mut feeds: HashMap<usize, (u64, FeedSpec, WsHandle)> = HashMap::new();
+        let mut last_usage_flush = Instant::now();
         loop {
             let mut ws_event: Option<(usize, WsEvent)> = None;
             tokio::select! {
                 _ = timer.tick() => {}
                 event = ws_rx.recv() => { ws_event = event; }
+            }
+            // Budget check on every wake (WebSocket events `continue` before
+            // the timer path below).
+            if ws_event.is_some() {
+                enforce_rpc_budgets(&state);
             }
             // Snapshot running profiles.
             let snapshot: Vec<(usize, u64, Option<u64>, Config)> = {
@@ -894,7 +932,7 @@ pub fn spawn(state: Arc<AppState>) {
                         spec.clone(),
                         *index,
                         ws_tx.clone(),
-                        None,
+                        meter_of(&state, *index).map(|m| m as Arc<dyn FeedMeter>),
                     );
                     feeds.insert(*index, (*run_id, spec, handle));
                 }
@@ -910,6 +948,12 @@ pub fn spawn(state: Arc<AppState>) {
                     }
                 }
             }
+            // Phase 7b: restore/persist today's usage and enforce budgets.
+            if last_usage_flush.elapsed() >= USAGE_FLUSH_EVERY {
+                last_usage_flush = Instant::now();
+                persist_usage(&state);
+            }
+            enforce_rpc_budgets(&state);
         }
     });
 }
@@ -959,6 +1003,9 @@ async fn handle_pending(
     let tx: &serde_json::Value = match input {
         PendingInput::Full(tx) => tx,
         PendingInput::Hash(_) => {
+            if let Some(meter) = meter_of(state, index) {
+                meter.record("eth_getTransactionByHash");
+            }
             fetched = match rpc.call("eth_getTransactionByHash", json!([hash])).await {
                 Ok(tx) if !tx.is_null() => tx,
                 _ => return,
@@ -990,6 +1037,79 @@ async fn handle_pending(
         false,
     )
     .await;
+}
+
+/// How often today's RPC usage is written to the safety ledger.
+const USAGE_FLUSH_EVERY: Duration = Duration::from_secs(30);
+
+fn meter_of(state: &AppState, index: usize) -> Option<Arc<RpcMeter>> {
+    state
+        .copy_mint
+        .lock()
+        .profiles
+        .get(index)
+        .map(|p| p.meter.clone())
+}
+
+/// Merge today's saved usage into a fresh meter (once).
+fn seed_meter(ledger: &crate::copy_ledger::CopyLedger, meter: &RpcMeter, profile_id: &str) {
+    if meter.is_seeded() || profile_id.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    let day = day_key(now);
+    if let Ok((calls, cu)) = ledger.rpc_usage_get(&day, profile_id) {
+        meter.seed(&day, calls, cu, now);
+    }
+}
+
+/// Seed unseeded meters and save seeded ones. Lock order: the monitor lock
+/// is released before the ledger is touched.
+fn persist_usage(state: &AppState) {
+    let meters: Vec<(Arc<RpcMeter>, String)> = {
+        let monitor = state.copy_mint.lock();
+        monitor
+            .profiles
+            .iter()
+            .filter_map(|p| p.config.as_ref().map(|c| (p.meter.clone(), c.profile_id.clone())))
+            .collect()
+    };
+    let Ok(ledger) = state.ledger() else {
+        return;
+    };
+    let now = now_unix();
+    for (meter, profile_id) in meters {
+        if profile_id.is_empty() {
+            continue;
+        }
+        seed_meter(&ledger, &meter, &profile_id);
+        if let Some((day, calls, cu)) = meter.today_for_persist(now) {
+            let _ = ledger.rpc_usage_put(&day, &profile_id, calls, cu, now);
+        }
+    }
+}
+
+/// Phase 7b: pause any running profile whose estimated RPC usage today has
+/// reached its budget. Pausing only stops watching (like Stop); attempts
+/// already broadcast are unaffected, and it never resumes by itself.
+fn enforce_rpc_budgets(state: &AppState) {
+    let over: Vec<usize> = {
+        let monitor = state.copy_mint.lock();
+        monitor
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.run.is_some())
+            .filter_map(|(i, p)| {
+                let budget = parse_budget(&p.config.as_ref()?.rpc_budget_cu_per_day)?;
+                (p.meter.cu_today() >= budget).then_some(i)
+            })
+            .collect()
+    };
+    for index in over {
+        eprintln!("[copy-mint] profile {index}: daily RPC budget reached; watching paused");
+        end_run(state, index, Some("rpcBudget"));
+    }
 }
 
 /// Record feed state changes (connection, which pending feed) for status.
@@ -1026,11 +1146,14 @@ async fn poll(
     id: u64,
     next: Option<u64>,
 ) -> Result<bool, &'static str> {
+    let meter = meter_of(state, index).unwrap_or_default();
+    meter.record("eth_chainId");
     if rpc.chain_id().await.map_err(|_| "rpcError")?
         != cfg.chain_id().map_err(|_| "chainMismatch")?
     {
         return Err("chainMismatch");
     }
+    meter.record("eth_blockNumber");
     let tip = rpc.block_number().await.map_err(|_| "rpcError")?;
     if let Some(p) = state.copy_mint.lock().profiles.get_mut(index) {
         p.last_block = Some(tip);
@@ -1052,6 +1175,7 @@ async fn poll(
             return Ok(false);
         }
         let tag = format!("0x{number:x}");
+        meter.record("eth_getBlockByNumber");
         let block = rpc
             .call("eth_getBlockByNumber", json!([tag, true]))
             .await
@@ -1064,6 +1188,7 @@ async fn poll(
             let Some(candidate) = Candidate::from_transaction(tx, cfg) else {
                 continue;
             };
+            meter.record("eth_getTransactionReceipt");
             let receipt = rpc
                 .call("eth_getTransactionReceipt", json!([candidate.hash]))
                 .await
@@ -2043,6 +2168,78 @@ mod tests {
         let v = serde_json::to_value(&st).unwrap();
         assert_eq!(v["pendingFeed"], "unfiltered");
         server.abort();
+    }
+
+    /// Phase 7b: the meter counts exactly the detection calls the monitor
+    /// sent to the (mock) RPC, with the estimated CU from the table.
+    #[tokio::test]
+    async fn rpc_meter_counts_detection_calls_from_mock_rpc() {
+        let h = Harness::start("meter", 2).await;
+        assert_eq!(h.poll(101).await, Ok(true));
+        let st = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
+        let u = &st.rpc_usage;
+        for method in ["eth_blockNumber", "eth_getBlockByNumber", "eth_getTransactionReceipt"] {
+            assert_eq!(
+                u.by_method[method].calls,
+                h.params(method).len() as u64,
+                "{method}"
+            );
+        }
+        assert_eq!(u.by_method["eth_getBlockByNumber"].calls, 8);
+        assert_eq!(u.by_method["eth_getTransactionReceipt"].calls, 1);
+        assert_eq!(u.by_method["eth_chainId"].calls, 1);
+        // 1×chainId(0) + 1×blockNumber(10) + 8×block(20) + 1×receipt(20).
+        assert_eq!(u.est_cu_today, 10 + 160 + 20);
+        assert_eq!(u.calls_today, 11);
+        assert_eq!(u.calls_last_hour, 11);
+        assert!(!u.by_method.contains_key("eth_estimateGas"), "attempt path not metered");
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["rpcUsage"]["estCuToday"], 190);
+        assert!(v["rpcUsage"]["byMethod"]["eth_getBlockByNumber"]["calls"].is_number());
+    }
+
+    /// Phase 7b: reaching the daily RPC budget pauses watching with a clear
+    /// issue, does not resume by itself, and Start refuses until the day
+    /// rolls over or the budget is raised. Usage survives a restart.
+    #[tokio::test]
+    async fn rpc_budget_pauses_profile_and_usage_survives_restart() {
+        let h = Harness::start("budget", 2).await;
+        {
+            let mut monitor = h.state.copy_mint.lock();
+            let cfg = monitor.profiles[0].config.as_mut().unwrap();
+            cfg.rpc_budget_cu_per_day = "150".into();
+            cfg.profile_id = "p-budget".into();
+        }
+        enforce_rpc_budgets(&h.state);
+        assert!(status(&h.state).unwrap().profiles[0].running, "under budget");
+        assert_eq!(h.poll(101).await, Ok(true)); // ~190 CU
+        enforce_rpc_budgets(&h.state);
+        let st = status(&h.state).unwrap().profiles.into_iter().next().unwrap();
+        assert!(!st.running);
+        assert_eq!(st.issue, Some("rpcBudget"));
+        // Still paused after further sweeps (never auto-resumes).
+        enforce_rpc_budgets(&h.state);
+        assert!(!status(&h.state).unwrap().profiles[0].running);
+        let Err(err) = super::start(&h.state, 0, "") else {
+            panic!("start must be refused while over the RPC budget");
+        };
+        assert!(err.contains("RPC budget"), "{err}");
+
+        // Persist, then simulate a restart with a fresh meter: today's
+        // estimate is restored from the safety ledger, so the budget holds.
+        persist_usage(&h.state);
+        h.state.copy_mint.lock().profiles[0].meter = Arc::new(RpcMeter::default());
+        assert!(super::start(&h.state, 0, "").is_err(), "restored usage still over budget");
+        assert_eq!(status(&h.state).unwrap().profiles[0].rpc_usage.est_cu_today, 190);
+
+        // Raising the budget lets the operator start again.
+        h.state.copy_mint.lock().profiles[0]
+            .config
+            .as_mut()
+            .unwrap()
+            .rpc_budget_cu_per_day = "1000".into();
+        assert!(super::start(&h.state, 0, "").is_ok());
+        assert!(status(&h.state).unwrap().profiles[0].running);
     }
 
     #[test]

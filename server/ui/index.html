@@ -861,6 +861,9 @@
                         <option value="off" data-i18n="copy.pendingFilterOff"></option>
                       </select>
                     </label>
+                    <label><span data-i18n="copy.rpcBudgetField"></span>
+                      <input id="copy-rpc-budget" type="text" inputmode="numeric" placeholder="1000000" />
+                    </label>
                     <label><span data-i18n="copy.maxPriceNft"></span>
                       <input id="copy-max-price-nft" type="text" inputmode="decimal" placeholder="0.05" />
                     </label>
@@ -882,6 +885,7 @@
                 </div>
               </form>
               <p id="copy-status" role="status"></p>
+              <p id="copy-rpc-usage" class="muted"></p>
               <h3 data-i18n="copy.history"></h3>
               <ul id="copy-events"></ul>
             </div>

@@ -1537,6 +1537,7 @@ function renderCopyMint(state) {
     : "";
   const block = profile.lastBlock != null ? " · " + t("copy.block") + " " + profile.lastBlock : "";
   $("copy-status").textContent = t("copy." + status) + " · " + profile.used + "/" + profile.config.totalCap + daily + feed + pendingFeed + block + ledger;
+  $("copy-rpc-usage").textContent = formatRpcUsage(profile);
   const approval = profile.pendingApproval;
   $("copy-approval").classList.toggle("hidden", !approval);
   if (approval) {
@@ -1563,6 +1564,27 @@ function renderCopyMint(state) {
   }));
 }
 
+// Phase 7b: compact RPC usage line. Calls are exact; CU are estimates.
+function compactNumber(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(n);
+}
+
+function formatRpcUsage(profile) {
+  const u = profile.rpcUsage;
+  if (!u) return "";
+  let line = t("copy.rpcToday")
+    .replace("{calls}", compactNumber(u.callsToday))
+    .replace("{cu}", compactNumber(u.estCuToday))
+    .replace("{month}", u.projectedMonthlyCu ? compactNumber(u.projectedMonthlyCu) : "—");
+  const budget = Number(profile.config.rpcBudgetCuPerDay || 0);
+  if (budget) line += " · " + t("copy.rpcBudgetOf").replace("{budget}", compactNumber(budget));
+  return line;
+}
+
 function fillCopyMint(config, wallets) {
   copyWallets = wallets;
   const chain = $("copy-chain");
@@ -1582,6 +1604,7 @@ function fillCopyMint(config, wallets) {
     "total-cap": config.totalCap, cooldown: config.cooldownSec,
     detection: config.detection || "poll", depth: config.confirmationDepth ?? 2, "ws-url": config.wsUrl || "",
     "pending-filter": config.pendingFilter || "auto",
+    "rpc-budget": config.rpcBudgetCuPerDay || "",
     "max-price-nft": config.maxPricePerNft || "", "max-gas-fee": config.maxGasFee || "",
     "max-event-spend": config.maxEventSpend || "", "max-wallets-event": config.maxWalletsPerEvent || 0,
     mode: copyModeOf(config)
@@ -1692,6 +1715,7 @@ $("copy-form").addEventListener("submit", (event) => {
     confirmationDepth: Number($("copy-depth").value),
     wsUrl: $("copy-ws-url").value.trim(),
     pendingFilter: $("copy-pending-filter").value,
+    rpcBudgetCuPerDay: $("copy-rpc-budget").value.trim(),
     maxPricePerNft: $("copy-max-price-nft").value.trim(),
     maxGasFee: $("copy-max-gas-fee").value.trim(),
     maxEventSpend: $("copy-max-event-spend").value.trim(),

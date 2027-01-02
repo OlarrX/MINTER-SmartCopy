@@ -39,7 +39,7 @@ use serde::Serialize;
 use minter_core::strategy::{PersistentBudget, WalletTxState};
 
 pub const FILE_NAME: &str = "safety-ledger.db";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS copy_events (
@@ -218,12 +218,74 @@ impl CopyLedger {
                     )?;
                 }
             }
+            if v < 3 {
+                // Phase 7b: today's RPC usage estimate per profile, so a
+                // restart does not zero the day. Not money; never gates
+                // spending. IF NOT EXISTS keeps this idempotent.
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS rpc_usage (
+                        day TEXT NOT NULL,
+                        profile_id TEXT NOT NULL,
+                        calls INTEGER NOT NULL DEFAULT 0,
+                        est_cu INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (day, profile_id)
+                    );",
+                )?;
+            }
             if v < SCHEMA_VERSION {
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             Ok(())
         };
         run(&conn).map_err(|e| format!("safety ledger {}: {e}", self.path.display()))
+    }
+
+    /// Phase 7b: today's saved RPC usage for a profile (calls, est. CU).
+    pub fn rpc_usage_get(&self, day: &str, profile_id: &str) -> Result<(u64, u64), String> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT calls, est_cu FROM rpc_usage WHERE day = ?1 AND profile_id = ?2",
+                params![day, profile_id],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            )
+            .optional()
+            .map(|v| v.unwrap_or((0, 0)))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Phase 7b: save today's absolute RPC usage totals for a profile.
+    /// Never lowers a saved value (MAX), so a racing writer cannot erase
+    /// usage. Old days are pruned after 30 days.
+    pub fn rpc_usage_put(
+        &self,
+        day: &str,
+        profile_id: &str,
+        calls: u64,
+        est_cu: u64,
+        at: u64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO rpc_usage (day, profile_id, calls, est_cu, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(day, profile_id) DO UPDATE SET
+               calls = MAX(calls, excluded.calls),
+               est_cu = MAX(est_cu, excluded.est_cu),
+               updated_at = excluded.updated_at",
+            params![
+                day,
+                profile_id,
+                calls.min(i64::MAX as u64) as i64,
+                est_cu.min(i64::MAX as u64) as i64,
+                at as i64
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let cutoff = day_key(at.saturating_sub(30 * 86_400));
+        let _ = conn.execute("DELETE FROM rpc_usage WHERE day < ?1", params![cutoff]);
+        Ok(())
     }
 
     /// Record a source mint before any wallet is attempted. The UNIQUE
@@ -935,5 +997,23 @@ mod tests {
         assert_eq!(l.run_nfts("run-1", None).unwrap(), 0);
         let events = l.recent_events(5).unwrap();
         assert_eq!(events[0].results[0].status, "dry_run_ok");
+    }
+
+    #[test]
+    fn rpc_usage_survives_reopen_and_never_decreases() {
+        let (l, path) = ledger("rpc-usage");
+        assert_eq!(l.rpc_usage_get("2027-01-02", "p1").unwrap(), (0, 0));
+        l.rpc_usage_put("2027-01-02", "p1", 10, 500, 1_798_848_000).unwrap();
+        l.rpc_usage_put("2027-01-02", "p1", 5, 100, 1_798_848_001).unwrap();
+        drop(l);
+        let l = CopyLedger::open(&path).unwrap();
+        assert_eq!(l.rpc_usage_get("2027-01-02", "p1").unwrap(), (10, 500));
+        assert_eq!(l.rpc_usage_get("2027-01-02", "p2").unwrap(), (0, 0));
+        let v: i64 = l
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 3);
     }
 }

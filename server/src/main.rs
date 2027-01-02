@@ -20,6 +20,7 @@ mod market_agg;
 mod market_db;
 mod market_sync;
 mod reporters;
+mod rpc_meter;
 mod server_host;
 mod state;
 mod statefiles;

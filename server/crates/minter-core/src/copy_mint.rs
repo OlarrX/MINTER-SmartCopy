@@ -107,6 +107,12 @@ pub struct Config {
     /// original unfiltered feed. Only meaningful with detection "pending".
     #[serde(default = "default_pending_filter")]
     pub pending_filter: String,
+    /// Phase 7b: optional daily RPC budget for this profile's detection,
+    /// in estimated compute units (whole number; empty = off). When today's
+    /// estimate reaches it, watching pauses with an issue message until the
+    /// operator restarts (never affects anything already broadcast).
+    #[serde(default)]
+    pub rpc_budget_cu_per_day: String,
 }
 
 fn default_detection() -> String {
@@ -155,6 +161,7 @@ impl Default for Config {
             max_wallets_per_event: 0,
             manual_approval: false,
             pending_filter: default_pending_filter(),
+            rpc_budget_cu_per_day: String::new(),
         }
     }
 }
@@ -225,6 +232,20 @@ impl Config {
         }
         if !matches!(self.pending_filter.as_str(), "auto" | "alchemy" | "off") {
             bail!("Pending filter must be auto, alchemy or off");
+        }
+        self.rpc_budget_cu_per_day = self
+            .rpc_budget_cu_per_day
+            .trim()
+            .replace(['_', ','], "");
+        if !self.rpc_budget_cu_per_day.is_empty() {
+            match self.rpc_budget_cu_per_day.parse::<u64>() {
+                Ok(n) if (1..=10_000_000_000_000).contains(&n) => {
+                    self.rpc_budget_cu_per_day = n.to_string();
+                }
+                _ => bail!(
+                    "RPC budget must be a whole number of compute units per day (or empty for no limit)"
+                ),
+            }
         }
         if self.confirmation_depth > 12 {
             bail!("Confirmation depth must be between 0 and 12 blocks");
@@ -584,5 +605,20 @@ mod tests {
             cfg.enabled_watch_hex(),
             vec!["0x00000000000000000000000000000000000000aa".to_string()]
         );
+    }
+
+    #[test]
+    fn rpc_budget_validated() {
+        let mut cfg = Config::default();
+        assert!(cfg.rpc_budget_cu_per_day.is_empty());
+        cfg.rpc_budget_cu_per_day = " 1,000,000 ".into();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.rpc_budget_cu_per_day, "1000000");
+        for bad in ["0", "-5", "1.5", "lots"] {
+            cfg.rpc_budget_cu_per_day = bad.into();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+        cfg.rpc_budget_cu_per_day = "".into();
+        assert!(cfg.validate().is_ok());
     }
 }

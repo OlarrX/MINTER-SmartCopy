@@ -668,7 +668,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         tokio::spawn(mock_pending_node(listener, true, seen.clone()));
-        let mut handle = spawn_ws_spec(vec![format!("ws://{addr}")], 1, filtered(true), None);
+        let meter = Arc::new(crate::rpc_meter::RpcMeter::default());
+        let mut handle = spawn_ws_spec(
+            vec![format!("ws://{addr}")],
+            1,
+            filtered(true),
+            Some(meter.clone() as Arc<dyn FeedMeter>),
+        );
         assert_eq!(next(&mut handle).await, Some(WsEvent::PendingFeed("filtered")));
         assert_eq!(next(&mut handle).await, Some(WsEvent::Connected));
         match next(&mut handle).await {
@@ -694,6 +700,12 @@ mod tests {
             .lock()
             .iter()
             .any(|v| v["params"][0] == "newPendingTransactions"));
+        // Phase 7b meter: socket requests and every pushed notification.
+        let usage = meter.snapshot();
+        assert_eq!(usage.by_method["ws:eth_chainId"].calls, 1);
+        assert_eq!(usage.by_method["ws:eth_subscribe"].calls, 1);
+        assert_eq!(usage.by_method["ws:notification"].calls, 1);
+        assert_eq!(usage.est_cu_today, 10 + crate::rpc_meter::NOTIFICATION_CU);
     }
 
     /// "auto": a standard node refuses the Alchemy method, so the feed
